@@ -1,0 +1,12 @@
+# Directories
+.idea/
+cmake-build-*/
+build/
+build-*/
+vcpkg_installed/
+.venv/
+__pycache__/
+data/
+
+# Files
+*.bin
