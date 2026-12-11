@@ -12,6 +12,9 @@ using Clock = std::chrono::steady_clock;
 
 class BenchCamera final : public Camera {
 public:
+    BenchCamera(Controller &controller, bool previewEnabled, int framesPerSecond)
+        : controller_(controller), previewEnabled_(previewEnabled), interval_(1'000'000'000ns / framesPerSecond) {}
+
     Json initialize() override { return {{"synthetic", true}}; }
 
     void arm(const fs::path &) override {
@@ -19,9 +22,31 @@ public:
         std::this_thread::sleep_for(250ms);
     }
 
-    void capture() override { std::this_thread::sleep_for(20ms); }
+    void capture() override {
+        if (!previewEnabled_) {
+            std::this_thread::sleep_for(20ms);
+            return;
+        }
+        std::this_thread::sleep_for(interval_);
+        constexpr unsigned width = 320, height = 240;
+        std::array<std::uint8_t, width * height> image;
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                const unsigned phase = (x + frame_ * 3) % width;
+                image[y * width + x] = static_cast<std::uint8_t>((phase / 32 % 2 ? 80 : 0) + y * 2 / 3);
+            }
+        }
+        ++frame_;
+        controller_.offerPreview(image, width, height);
+    }
 
     Json finish(std::uint64_t) override { return {{"synthetic", true}, {"matches_daq", true}}; }
+
+private:
+    Controller &controller_;
+    bool previewEnabled_;
+    std::chrono::nanoseconds interval_;
+    unsigned frame_ = 0;
 };
 
 class BenchDaq final : public Daq {
@@ -82,7 +107,10 @@ Json loadSettings(const fs::path &configFile) {
 void serveAcquisition(Controller &controller, const Json &settings) {
     std::cout << "PLC BENCH MODE. Synthetic V/I. Test manifests: " << settings.at("ssd_root")
               << std::endl;
-    BenchCamera camera;
-    controller.serve(camera, [](const fs::path &) { return std::make_unique<BenchDaq>(); });
+    const int previewFps = settings.value("synthetic_camera_fps", 100);
+    if (previewFps < 1 || previewFps > 240)
+        throw std::invalid_argument("synthetic_camera_fps must be between 1 and 240");
+    BenchCamera camera(controller, settings.contains("manual_ops_ui"), previewFps);
+    controller.serve(camera, [](const fs::path &) { return std::make_unique<BenchDaq>(); }, [] {});
 }
 } // namespace acquisition

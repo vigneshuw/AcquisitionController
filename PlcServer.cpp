@@ -45,6 +45,8 @@ std::uint16_t stateCode(State state) {
         return 5;
     case State::Stopped:
         return 6;
+    case State::WaitingForDevices:
+        return 7;
     }
     return 5;
 }
@@ -166,24 +168,34 @@ int PlcServer::handleRequest(Connection &socket, const std::uint8_t *request, in
         return modbus_reply_exception(ctx, request, MODBUS_EXCEPTION_ILLEGAL_FUNCTION);
     if (length != fixedRequestLength)
         return -1;
+    auto readStatus = [&] {
+        const auto status = controller_.plcSnapshot();
+        if (deviceGeneration_ != status.deviceGeneration) {
+            runRequest_.reset();
+            deviceGeneration_ = status.deviceGeneration;
+        }
+        return status;
+    };
+    auto status = readStatus();
     if (function == MODBUS_FC_WRITE_SINGLE_REGISTER) {
         if (word(request + 8) != 0)
             return modbus_reply_exception(ctx, request, MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS);
         const auto requested = word(request + 10);
         if (requested > 1)
             return modbus_reply_exception(ctx, request, MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
-        // A written zero enables the first START. Later writes act on level changes.
+        // An explicit zero enables START after startup or after hardware reconnect.
         if (requested == 1) {
-            if (!runRequest_ || controller_.plcSnapshot().state == State::Fault ||
-                (*runRequest_ == 0 && !controller_.submit(Event::Start)))
+            if (!runRequest_ || status.state == State::Fault || status.state == State::WaitingForDevices ||
+                (*runRequest_ == 0 && !controller_.submit(Event::Start, status.deviceGeneration)))
                 return modbus_reply_exception(ctx, request, MODBUS_EXCEPTION_SLAVE_OR_SERVER_BUSY);
         } else if (runRequest_ == 1) {
             controller_.submit(Event::End);
         }
         runRequest_ = requested;
+        status = readStatus();
     }
     // Form the whole input table from one status snapshot before replying.
-    const auto words = plcRegisters(controller_.plcSnapshot(), runRequest_ == 0, config_);
+    const auto words = plcRegisters(status, runRequest_ == 0, config_);
     std::copy(words.begin(), words.end(), socket.mapping->tab_input_registers);
     socket.mapping->tab_registers[0] = runRequest_.value_or(0);
     return modbus_reply(ctx, request, length, socket.mapping.get());

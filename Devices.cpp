@@ -8,6 +8,9 @@
 
 namespace acquisition {
 namespace {
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
 template <class T> T integer(const Json &obj, const char *field, T minimum) {
     const auto &v = obj.at(field);
     if (!v.is_number_integer() || v < minimum || v > std::numeric_limits<T>::max())
@@ -45,14 +48,25 @@ template <class Action> auto cameraCall(Action action) {
     }
 }
 class Cavitar final : public Camera {
-    HardwareTriggeredAcquisition device_;
+    std::unique_ptr<HardwareTriggeredAcquisition> device_;
+    std::string serial_;
+    const bool illumination_;
     CameraConfig config_;
     DaqClockConfig clock_;
     AppliedCameraConfig applied_{};
     std::unique_ptr<DaqClockRecording> recording_;
+    std::function<void(const Frame &)> observe_;
+    Clock::time_point lastFrameOrLinkCheck_{};
 
   public:
-    Cavitar(const Json &c, double rate) {
+    Cavitar(const Json &c, double rate, Controller &controller, bool previewEnabled)
+        : serial_(c.value("serial", std::string{})), illumination_(c.at("illumination").get<bool>()) {
+        observe_ = [this, &controller, previewEnabled](const Frame &frame) {
+            lastFrameOrLinkCheck_ = Clock::now();
+            if (previewEnabled)
+                controller.offerPreview(frame.pixels, frame.width, frame.height,
+                                        frame.pixelFormat == PixelFormat::Mono12);
+        };
         clock_ = {rate, integer<std::uint32_t>(c, "divisor", 1)};
         config_.frameRate = clock_.frameRate();
         const auto format = c.at("pixel_format").get<std::string>();
@@ -67,10 +81,29 @@ class Cavitar final : public Camera {
         config_.height = integer<std::uint16_t>(c, "height", 0);
     }
     Json initialize() override {
-        cameraCall([&] {
-            device_.initializeDevice();
-            applied_ = device_.configureDevice(config_);
-        });
+        device_.reset();
+        std::unique_ptr<HardwareTriggeredAcquisition> device;
+        try {
+            cameraCall([&] {
+                device = std::make_unique<HardwareTriggeredAcquisition>();
+                device->initializeDevice(serial_);
+                serial_ = device->serialNumber();
+            });
+        } catch (const std::runtime_error &error) {
+            throw DeviceUnavailable(error.what());
+        }
+        try {
+            applied_ = cameraCall([&] { return device->configureDevice(config_); });
+        } catch (const std::runtime_error &) {
+            // A configuration error still faults if the device can answer a live read.
+            try {
+                cameraCall([&] { device->checkConnection(); });
+            } catch (const std::runtime_error &error) {
+                throw DeviceUnavailable(error.what());
+            }
+            throw;
+        }
+        device_ = std::move(device);
         return {{"width", applied_.width},
                 {"height", applied_.height},
                 {"offset_x", applied_.offsetX},
@@ -81,13 +114,34 @@ class Cavitar final : public Camera {
                 {"trigger_rate_hz", clock_.frameRate()},
                 {"pixel_format", applied_.pixelFormat == PixelFormat::Mono8 ? "Mono8" : "Mono12"}};
     }
+    void checkIdle() override {
+        try {
+            cameraCall([&] { device_->checkConnection(); });
+        } catch (const std::runtime_error &error) {
+            // Publish the offline state first. The next attempt releases this session.
+            throw DeviceUnavailable(error.what());
+        }
+    }
     void arm(const fs::path &dir) override {
         cameraCall([&] {
-            recording_ = std::make_unique<DaqClockRecording>(device_, dir, applied_, clock_, false);
+            recording_ = std::make_unique<DaqClockRecording>(*device_, dir, applied_, clock_, illumination_);
         });
+        lastFrameOrLinkCheck_ = Clock::now();
     }
     void capture() override {
-        cameraCall([&] { recording_->captureOne(std::chrono::milliseconds(20)); });
+        cameraCall([&] { recording_->captureOne(20ms, observe_); });
+        const auto now = Clock::now();
+        if (now - lastFrameOrLinkCheck_ >= 1s) {
+            // With a quiet trigger clock the stream can time out even on a connected camera.
+            // Read the link only when frames stop so normal capture is unaffected.
+            lastFrameOrLinkCheck_ = now;
+            try {
+                cameraCall([&] { device_->checkConnection(); });
+            } catch (...) {
+                recording_.reset();
+                throw;
+            }
+        }
     }
     Json finish(std::uint64_t scans) override {
         // Keep finalization and destruction on the camera worker, including when finish throws.
@@ -102,13 +156,19 @@ class Cavitar final : public Camera {
     }
 };
 class VI final : public Daq {
+    std::chrono::duration<double> progressTimeout_;
     IdaqInterface device_;
+    Clock::time_point lastProgress_{};
+    std::uint64_t lastScanCount_ = 0;
 
   public:
-    explicit VI(IdaqConfig config) : device_(std::move(config)) {}
+    explicit VI(IdaqConfig config)
+        : progressTimeout_(std::max(3.0, 4.0 * config.sectionLength / config.clockRate)),
+          device_(std::move(config)) {}
     void start() override {
         if (!device_.startStreaming())
             throw std::runtime_error(device_.lastError());
+        lastProgress_ = Clock::now();
     }
     void stop() override {
         if (!device_.stopStreaming())
@@ -117,6 +177,14 @@ class VI final : public Daq {
     void check() override {
         if (device_.state() == IdaqState::Failed)
             throw std::runtime_error(device_.lastError());
+        const auto scanCount = device_.framesLogged();
+        const auto now = Clock::now();
+        if (scanCount != lastScanCount_) {
+            lastScanCount_ = scanCount;
+            lastProgress_ = now;
+        } else if (now - lastProgress_ >= progressTimeout_) {
+            throw std::runtime_error("No new DAQ scans while recording");
+        }
     }
     std::optional<Telemetry> telemetry() const override {
         const auto window = device_.latestScanAverage();
@@ -154,7 +222,11 @@ Json loadSettings(const fs::path &file) {
     d["mode"] = "Manual";
     d["pfp1_clock"] = true;
     d["zmq_enabled"] = false;
-    config.at("camera")["illumination"] = false;
+    auto &camera = config.at("camera");
+    if (!camera.contains("illumination"))
+        camera["illumination"] = false;
+    if (!camera.at("illumination").is_boolean())
+        throw std::invalid_argument("camera.illumination must be true or false");
     return config;
 }
 void serveAcquisition(Controller &controller, const Json &settings) try {
@@ -171,18 +243,20 @@ void serveAcquisition(Controller &controller, const Json &settings) try {
         // Use complete scan counts for each 100 ms window so averaging spans driver callbacks.
         config.averageWindowScans = static_cast<std::size_t>(scans);
     }
-    Cavitar camera(settings.at("camera"), config.clockRate);
+    Cavitar camera(settings.at("camera"), config.clockRate, controller, settings.contains("manual_ops_ui"));
     controller.serve(camera, [&](const fs::path &output) {
         auto run = config;
         run.outputPath = output;
         return std::make_unique<VI>(std::move(run));
     }, [&] {
-        if (plcMode) {
-            // Probe the DAQ before reporting Ready without starting its sample clock.
-            IdaqInterface daq(config);
-            if (!daq.initializeIdle())
-                throw std::runtime_error("DAQ initialization: " + daq.lastError());
-        }
+        // Use a fresh login; initializeIdle on an already configured SDK handle can return cached success.
+        IdaqInterface daq(config);
+        if (daq.initializeIdle())
+            return;
+        const auto error = "DAQ initialization: " + daq.lastError();
+        if (daq.lastErrorWasConnectionFailure())
+            throw DeviceUnavailable(error);
+        throw std::runtime_error(error);
     });
 } catch (BGAPI2::Exceptions::IException &error) {
     throw std::runtime_error(std::string(error.GetFunctionName().get()) + ": " +

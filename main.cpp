@@ -1,5 +1,8 @@
 #include "Devices.hpp"
 #include "PlcServer.hpp"
+#ifdef ACQUISITION_MANUAL_OPS_UI
+#include "ManualOpsServer.hpp"
+#endif
 #include <cerrno>
 #include <csignal>
 #include <future>
@@ -29,7 +32,8 @@ void command(Controller &controller, std::string line, bool plcMode) {
     } else if (!line.empty())
         std::cerr << "Use START, END, or STATUS\n";
 }
-void console(Controller &controller, std::future<void> &worker, std::future<void> &network) {
+void console(Controller &controller, std::future<void> &worker, std::future<void> &network,
+             bool operatorUi) {
     const bool plcMode = network.valid();
     bool inputOpen = true;
     std::string line;
@@ -38,12 +42,12 @@ void console(Controller &controller, std::future<void> &worker, std::future<void
             try {
                 worker.get();
             } catch (const std::exception &error) {
-                if (!plcMode)
+                if (!plcMode && !operatorUi)
                     throw;
                 std::cerr << "Acquisition worker: " << error.what() << std::endl;
             }
-            // Keep Modbus available after a hardware fault so the PLC can read the inhibit.
-            if (!plcMode)
+            // Keep the PLC inhibit and operator diagnostics readable after a hardware fault.
+            if (!plcMode && !operatorUi)
                 return;
         }
         if (plcMode && network.wait_for(0ms) == std::future_status::ready) {
@@ -92,9 +96,18 @@ int main(int argc, char **argv) {
         std::signal(SIGTERM, signalStop);
         const auto settings = loadSettings(argv[2]);
         const bool plcMode = settings.contains("modbus");
+        const bool operatorUi = settings.contains("manual_ops_ui");
         if (acknowledge && !plcMode)
             throw std::invalid_argument("--ack-fault requires PLC mode");
         Controller controller(settings.at("ssd_root").get<std::string>(), settings, plcMode, acknowledge);
+#ifdef ACQUISITION_MANUAL_OPS_UI
+        std::unique_ptr<ManualOpsServer> ui;
+        if (operatorUi)
+            ui = std::make_unique<ManualOpsServer>(controller, settings, argv[2]);
+#else
+        if (operatorUi)
+            throw std::invalid_argument("Rebuild with ACQUISITION_MANUAL_OPS_UI=ON to enable manual_ops_ui");
+#endif
         std::unique_ptr<PlcServer> server;
         std::future<void> network;
         std::jthread networkThread;
@@ -115,7 +128,7 @@ int main(int argc, char **argv) {
             }
         });
         try {
-            console(controller, worker, network);
+            console(controller, worker, network, operatorUi);
         } catch (...) {
             controller.submit(Event::Shutdown);
             throw;

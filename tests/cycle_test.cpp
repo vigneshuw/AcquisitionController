@@ -6,6 +6,7 @@
 #include <iostream>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace acquisition;
 using namespace std::chrono_literals;
@@ -37,6 +38,8 @@ enum class Scenario {
     SurplusWithIncompleteFrame,
     SurplusWithUnsavedFrame,
     SurplusWithPartialDaqScan,
+    DaqOverrun,
+    DaqCacheOverflow,
     Shutdown
 };
 struct Probe {
@@ -126,7 +129,10 @@ class TestDaq final : public Daq {
     }
     Json counts() const override {
         return {
-            {"scans", 253}, {"overruns", 0}, {"cache_overflows", 0}, {"partial_values_discarded", p_.scenario == Scenario::SurplusWithPartialDaqScan ? 4 : 0}};
+            {"scans", 253},
+            {"overruns", p_.scenario == Scenario::DaqOverrun ? 1 : 0},
+            {"cache_overflows", p_.scenario == Scenario::DaqCacheOverflow ? 1 : 0},
+            {"partial_values_discarded", p_.scenario == Scenario::SurplusWithPartialDaqScan ? 4 : 0}};
     }
 };
 void exercise(Scenario scenario, const fs::path &root) {
@@ -163,15 +169,24 @@ void exercise(Scenario scenario, const fs::path &root) {
                 return (s.state == State::Ready || s.state == State::Fault) && s.run != previous;
             });
             const auto s = c.snapshot();
+            const auto operatorStatus = c.operatorSnapshot();
+            if (scenario == Scenario::CaptureFailure)
+                require(operatorStatus.camera.connection == DeviceConnection::Fault &&
+                        operatorStatus.camera.error == "Injected camera failure",
+                        "Camera failure missing from operator status");
+            if (scenario == Scenario::DaqFault)
+                require(operatorStatus.daq.connection == DeviceConnection::Fault &&
+                        operatorStatus.daq.error == "Injected DAQ fault",
+                        "DAQ failure missing from operator status");
             require(!s.run.empty(), "Missing run path");
             auto result = Json::parse(std::ifstream(s.run / "run.json"));
             require(result == s.lastResult, "Snapshot and persisted result differ");
             const bool acceptedSurplus = scenario == Scenario::OneTrailingFrame ||
-                                         scenario == Scenario::TwoTrailingFrames;
+                                         scenario == Scenario::TwoTrailingFrames ||
+                                         scenario == Scenario::SurplusWithPartialDaqScan;
             require(result.at("complete") == (scenario == Scenario::Normal || acceptedSurplus),
                     "Unexpected run outcome");
-            const bool hasTrailingWarning = acceptedSurplus || scenario == Scenario::SurplusWithPartialDaqScan;
-            require(result.at("warnings").size() == (hasTrailingWarning ? 1u : 0u),
+            require(result.at("warnings").size() == (acceptedSurplus ? 1u : 0u),
                     "Unexpected trailing-frame warning count");
             if (acceptedSurplus)
                 require(s.state == State::Ready && result["errors"].empty(),
@@ -182,7 +197,7 @@ void exercise(Scenario scenario, const fs::path &root) {
                 require(s.state == State::Fault && result["errors"].size() == 1 &&
                             result["errors"][0]["operation"] == "camera.integrity",
                         "Invalid camera capture should remain a camera integrity fault");
-            if (hasTrailingWarning) {
+            if (acceptedSurplus) {
                 const int unpaired = scenario == Scenario::TwoTrailingFrames ? 2 : 1;
                 require(result["camera"]["unpaired_trailing_frames"] == unpaired &&
                             result["camera"]["matches_daq"] == false &&
@@ -190,8 +205,12 @@ void exercise(Scenario scenario, const fs::path &root) {
                         "Trailing-frame count or strict synchronization result is wrong");
             }
             if (scenario == Scenario::SurplusWithPartialDaqScan)
-                require(result["errors"].size() == 1 && result["errors"][0]["operation"] == "daq.integrity",
-                        "Trailing-frame tolerance concealed a DAQ fault");
+                require(result.at("daq").at("partial_values_discarded") == 4,
+                        "Manifest lost the partial final scan count");
+            if (scenario == Scenario::DaqOverrun || scenario == Scenario::DaqCacheOverflow)
+                require(s.state == State::Fault && result["errors"].size() == 1 &&
+                            result["errors"][0]["operation"] == "daq.integrity",
+                        "DAQ buffer loss should latch an integrity fault");
             const int expectedStarts =
                 (scenario == Scenario::CancelArming || scenario == Scenario::ArmFailure) ? 0 : run;
             require(p.starts == expectedStarts && p.stops == expectedStarts,
@@ -212,6 +231,73 @@ void exercise(Scenario scenario, const fs::path &root) {
     c.submit(Event::Shutdown);
     worker.get();
 }
+
+void exercisePreview(const fs::path &root) {
+    Probe p{Scenario::Normal};
+    Controller c(root, {{"manual_ops_ui", Json::object()}});
+    auto worker = std::async(std::launch::async, [&] {
+        TestCamera camera(p);
+        c.serve(camera, [&](const fs::path &path) { return std::make_unique<TestDaq>(p, path); }, [] {});
+    });
+    try {
+        await([&] { return c.snapshot().state == State::Ready; });
+        auto status = c.operatorSnapshot();
+        require(status.camera.connection == DeviceConnection::Connected &&
+                status.daq.connection == DeviceConnection::LastCheckPassed,
+                "Idle device status misleading");
+        const std::array<std::uint8_t, 4> mono8{0, 128, 192, 255};
+        const std::array<std::uint8_t, 8> mono12{0, 0, 0, 8, 0, 12, 255, 15};
+        c.offerPreview(mono8, 2, 2);
+        require(!c.previewFrame(), "Idle camera frame was published");
+        require(c.submit(Event::Start), "Preview cycle start rejected");
+        await([&] { return c.operatorSnapshot().state == State::Recording; });
+        status = c.operatorSnapshot();
+        require(status.daq.connection == DeviceConnection::Acquiring && !status.runId.empty(),
+                "Active run missing from operator status");
+        std::shared_ptr<const PreviewFrame> first;
+        await([&] {
+            c.offerPreview(mono8, 2, 2);
+            return static_cast<bool>(first = c.previewFrame());
+        });
+        require(first->runId == status.runId && first->width == 2 && first->height == 2 &&
+                static_cast<unsigned char>(first->pixels[1]) == 128, "Mono8 preview invalid");
+        std::shared_ptr<const PreviewFrame> second;
+        await([&] {
+            c.offerPreview(mono12, 2, 2, true);
+            second = c.previewFrame();
+            return second && second->sequence != first->sequence;
+        });
+        require(second->publishedAt - first->publishedAt >= 33'333'334ns,
+                "Preview exceeded 30 fps");
+        require(first->pixels == second->pixels, "Mono12 conversion invalid");
+        await([&] { return !c.previewFrame(); });
+
+        const std::vector<std::uint8_t> fullSize(1440 * 1080, 127);
+        std::shared_ptr<const PreviewFrame> resized;
+        await([&] {
+            c.offerPreview(fullSize, 1440, 1080);
+            return static_cast<bool>(resized = c.previewFrame());
+        });
+        require(resized->width == 960 && resized->height == 720 &&
+                resized->pixels.size() == 960 * 720 &&
+                static_cast<unsigned char>(resized->pixels.back()) == 127,
+                "Preview did not preserve aspect or pixel data while resizing");
+        require(c.submit(Event::End) && !c.previewFrame(), "Frame visible after END");
+        await([&] { return c.operatorSnapshot().state == State::Ready; });
+        require(c.operatorSnapshot().runId.empty(), "Finalized run shown as active");
+        require(c.submit(Event::Start), "Second preview cycle start rejected");
+        await([&] { return c.operatorSnapshot().state == State::Recording; });
+        require(c.operatorSnapshot().runId != first->runId && !c.previewFrame(),
+                "Old frame leaked into new recording");
+        require(c.submit(Event::End), "Second preview cycle end rejected");
+        await([&] { return c.operatorSnapshot().state == State::Ready; });
+    } catch (...) {
+        c.submit(Event::Shutdown);
+        throw;
+    }
+    c.submit(Event::Shutdown);
+    worker.get();
+}
 } // namespace
 int main() {
     char path[] = "/tmp/case2-tests-XXXXXX";
@@ -223,8 +309,10 @@ int main() {
               Scenario::CaptureFailure, Scenario::DaqFault, Scenario::Mismatch, Scenario::OneTrailingFrame,
               Scenario::TwoTrailingFrames, Scenario::ExcessFrames, Scenario::SurplusWithGap,
               Scenario::SurplusWithIncompleteFrame, Scenario::SurplusWithUnsavedFrame,
-              Scenario::SurplusWithPartialDaqScan, Scenario::Shutdown})
+              Scenario::SurplusWithPartialDaqScan, Scenario::DaqOverrun, Scenario::DaqCacheOverflow,
+              Scenario::Shutdown})
             exercise(scenario, path);
+        exercisePreview(path);
         fs::remove_all(path);
         return 0;
     } catch (const std::exception &e) {

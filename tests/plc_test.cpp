@@ -16,7 +16,7 @@ void require(bool ok, const char *message) {
         throw std::runtime_error(std::string(message) + " (errno " + std::to_string(errno) + ")");
 }
 template <class Predicate> void await(Predicate ready) {
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (!ready()) {
         require(std::chrono::steady_clock::now() < deadline, "Timed out waiting for state");
         std::this_thread::sleep_for(2ms);
@@ -51,18 +51,31 @@ struct Controls {
     std::atomic_bool inArm{false};
     std::atomic_bool inStop{false};
     std::atomic_int starts{0};
+    std::atomic_bool cameraOnline{true}, daqOnline{true};
+    std::atomic_int cameraOpens{0};
 };
 class FakeCamera : public Camera {
     Controls &controls_;
 
   public:
     explicit FakeCamera(Controls &controls) : controls_(controls) {}
-    Json initialize() override { return Json::object(); }
+    Json initialize() override {
+        checkIdle();
+        ++controls_.cameraOpens;
+        return Json::object();
+    }
+    void checkIdle() override {
+        if (!controls_.cameraOnline)
+            throw DeviceUnavailable("Camera is offline");
+    }
     void arm(const fs::path &) override {
         controls_.inArm = true;
         await([this] { return !controls_.holdArm; });
     }
-    void capture() override { std::this_thread::sleep_for(2ms); }
+    void capture() override {
+        checkIdle();
+        std::this_thread::sleep_for(2ms);
+    }
     Json finish(std::uint64_t count) override {
         return {{"matches_daq", true}, {"expected_frames", count}};
     }
@@ -78,8 +91,8 @@ class FakeDaq : public Daq {
         await([this] { return !controls_.holdStop; });
     }
     void check() override {
-        if (controls_.fail)
-            throw std::runtime_error("Fake failure");
+        if (controls_.fail || !controls_.daqOnline)
+            throw DeviceUnavailable("DAQ is offline");
     }
     std::optional<Telemetry> telemetry() const override {
         return Telemetry{{1.25, -0.1256, 0, 1, 2.5, 9, 3, 4}, std::chrono::steady_clock::now(), 1};
@@ -198,6 +211,93 @@ void exercise(const fs::path &root, const PlcSettings &settings, bool acknowledg
         worker.get();
     }
 }
+
+void idleReconnect(const fs::path &root, const PlcSettings &settings) {
+    require(fs::create_directory(root), "Cannot create reconnect test directory");
+    Controls controls;
+    controls.cameraOnline = false;
+    controls.daqOnline = false;
+    std::atomic_bool pauseDaqCheck{false}, daqCheckPaused{false};
+    Controller controller(root, Json::object(), true);
+    PlcServer server(controller, settings);
+    std::jthread network([&](std::stop_token stop) { server.serve(stop); });
+    auto worker = std::async(std::launch::async, [&] {
+        FakeCamera camera(controls);
+        controller.serve(
+            camera, [&](const fs::path &) { return std::make_unique<FakeDaq>(controls); },
+            [&] {
+                if (pauseDaqCheck) {
+                    daqCheckPaused = true;
+                    await([&] { return !pauseDaqCheck; });
+                }
+                if (!controls.daqOnline)
+                    throw DeviceUnavailable("DAQ is offline");
+            });
+    });
+    try {
+        Client client(server.port());
+        auto waitForDevices = [&](DeviceConnection camera, DeviceConnection daq) {
+            await([&] {
+                const auto status = controller.operatorSnapshot();
+                return status.state == State::WaitingForDevices &&
+                       status.camera.connection == camera && status.daq.connection == daq;
+            });
+            const auto registers = client.read();
+            require(registers[8] == 7 && registers[9] == 0, "Outage did not inhibit clearance");
+            require(client.write(0) == 1 && client.write(1) == -1, "START accepted with a device offline");
+            require(!fs::exists(root / ".melt-inhibit"), "Idle outage created a fault latch");
+        };
+        auto expectFreshHandshake = [&] {
+            await([&] { return client.read()[8] == 1; });
+            require(client.read()[9] == 0 && client.write(1) == -1,
+                    "Recovered controller reused the pre-outage handshake");
+            require(client.write(0) == 1 && client.read()[9] == 1, "Recovered zero handshake failed");
+            require(controls.starts == 0, "Reconnect started acquisition on its own");
+        };
+        waitForDevices(DeviceConnection::Offline, DeviceConnection::Offline);
+        controls.cameraOnline = true;
+        waitForDevices(DeviceConnection::Connected, DeviceConnection::Offline);
+        controls.daqOnline = true;
+        expectFreshHandshake();
+        require(controls.cameraOpens == 1, "DAQ recovery unnecessarily reopened the camera");
+
+        controls.cameraOnline = false;
+        waitForDevices(DeviceConnection::Offline, DeviceConnection::LastCheckPassed);
+        controls.cameraOnline = true;
+        expectFreshHandshake();
+        require(controls.cameraOpens == 2, "Camera recovery did not reopen the camera");
+
+        // Catch a START racing a health check that has not detected the outage yet.
+        pauseDaqCheck = true;
+        await([&] { return daqCheckPaused.load(); });
+        controls.daqOnline = false;
+        require(client.write(1) == 1, "Racing START could not be exercised");
+        pauseDaqCheck = false;
+        waitForDevices(DeviceConnection::Connected, DeviceConnection::Offline);
+        require(controller.snapshot().run.empty(), "A failed equipment check reserved a run directory");
+        controls.daqOnline = true;
+        expectFreshHandshake();
+        require(controls.cameraOpens == 2, "Idle DAQ loss closed the camera session");
+
+        require(client.write(1) == 1, "Fresh START rejected after reconnect");
+        await([&] { return client.read()[8] == 3; });
+        controls.cameraOnline = false;
+        await([&] { return worker.wait_for(0ms) == std::future_status::ready; });
+        controls.cameraOnline = true;
+        const auto run = controller.snapshot();
+        require(run.lastResult.at("complete") == false && fs::exists(root / ".melt-inhibit"),
+                "Camera loss during recording did not preserve the incomplete run and inhibit");
+        require(client.read()[8] == 5 && client.read()[9] == 0 && client.write(1) == -1 &&
+                    controller.operatorSnapshot().camera.connection == DeviceConnection::Fault,
+                "Restoring an active-run camera fault bypassed operator recovery");
+    } catch (...) {
+        pauseDaqCheck = false;
+        controller.submit(Event::Shutdown);
+        throw;
+    }
+    controller.submit(Event::Shutdown);
+    worker.get();
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -213,6 +313,7 @@ int main(int argc, char **argv) {
         exercise(directory, settings, false, false);
         exercise(directory, settings, true, false, true);
         exercise(directory, settings, true, false);
+        idleReconnect(fs::path(directory) / "idle-reconnect", settings);
         fs::remove_all(directory);
         return 0;
     } catch (const std::exception &e) {

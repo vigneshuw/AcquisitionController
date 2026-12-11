@@ -7,11 +7,20 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <stdexcept>
+#include <string>
 #include <nlohmann/json.hpp>
 
 namespace acquisition {
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
+
+/** A hardware connection error that can be retried while idle. */
+class DeviceUnavailable : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 /**
  * @brief Camera operations owned by the controller's camera worker.
@@ -23,6 +32,9 @@ struct Camera {
      * @return Camera settings read back during initialization.
      */
     virtual Json initialize() = 0;
+
+    /** Check an open, disarmed camera. Throw DeviceUnavailable if its link is lost. */
+    virtual void checkIdle() {}
 
     /**
      * @brief Open the recording and arm the camera for DAQ clock pulses.
@@ -84,7 +96,7 @@ using MakeDaq = std::function<std::unique_ptr<Daq>(const fs::path &)>;
 /** @brief Commands submitted by the PLC or the local console. */
 enum class Event { Start, End, Shutdown };
 /** @brief Lifecycle states of the paired acquisition. */
-enum class State { Initializing, Ready, Arming, Recording, Finalizing, Fault, Stopped };
+enum class State { Initializing, Ready, Arming, Recording, Finalizing, Fault, Stopped, WaitingForDevices };
 /** @brief Local status, including the latest finalized run manifest. */
 struct Snapshot {
     State state = State::Initializing;
@@ -95,6 +107,32 @@ struct Snapshot {
 struct PlcSnapshot {
     State state;
     std::optional<Telemetry> telemetry;
+    std::uint64_t deviceGeneration = 0; ///< Changes when an idle device outage invalidates a PLC handshake.
+};
+
+enum class DeviceConnection { NotChecked, Connected, LastCheckPassed, Acquiring, Offline, Fault };
+
+struct DeviceStatus {
+    DeviceConnection connection = DeviceConnection::NotChecked;
+    std::string error;
+};
+
+/** @brief Read-only operator view of the current acquisition and device checks. */
+struct OperatorSnapshot {
+    State state;
+    std::string runId;
+    DeviceStatus camera;
+    DeviceStatus daq;
+};
+
+/** @brief An immutable 8-bit grayscale image for the operator display. */
+struct PreviewFrame {
+    unsigned width;
+    unsigned height;
+    std::uint64_t sequence;
+    std::string runId;
+    std::chrono::steady_clock::time_point publishedAt;
+    std::string pixels;
 };
 /**
  * @brief Convert a lifecycle state to its console label.
@@ -123,9 +161,10 @@ class Controller {
     /**
      * @brief Submit an event from any thread.
      * @param event Requested start, end, or shutdown.
+     * @param deviceGeneration Optional PLC generation to reject an outdated START.
      * @return True if accepted. An inapplicable event leaves the current cycle intact.
      */
-    bool submit(Event event);
+    bool submit(Event event, std::optional<std::uint64_t> deviceGeneration = std::nullopt);
 
     /**
      * @brief Read local status under the controller lock.
@@ -139,6 +178,16 @@ class Controller {
      */
     PlcSnapshot plcSnapshot() const;
 
+    OperatorSnapshot operatorSnapshot() const;
+    std::shared_ptr<const PreviewFrame> previewFrame() const;
+
+    /**
+     * @brief Sample complete camera frames for the UI without waiting for HTTP readers.
+     * Pixels are tightly packed Mono8 or unpacked little-endian Mono12.
+     */
+    void offerPreview(std::span<const std::uint8_t> pixels, std::size_t width,
+                      std::size_t height, bool mono12 = false) noexcept;
+
     /** @brief Publish a startup failure and persist the melt inhibit in PLC mode. */
     void initializationFailed();
 
@@ -150,7 +199,7 @@ class Controller {
      *
      * @param camera Camera adapter owned by the calling thread.
      * @param makeDaq Factory for the fresh DAQ instance used by each run.
-     * @param checkDaq Optional idle hardware check before declaring Ready.
+     * @param checkDaq Optional recurring idle hardware check. Throw DeviceUnavailable for a lost link.
      */
     void serve(Camera &camera, const MakeDaq &makeDaq, const std::function<void()> &checkDaq = {});
 
@@ -171,15 +220,26 @@ class Controller {
 
     /** @return Path to the inhibit marker in the recording root. */
     fs::path inhibitPath() const;
+    State idleState() const;      ///< Called with mutex_ held.
+    State operatorState() const;  ///< Called with mutex_ held.
     int storageLock_ = -1;
     bool acknowledge_;
     bool faulted_ = false;
     std::optional<Telemetry> telemetry_;
     fs::path root_;
     Json settings_;
+    bool previewEnabled_;
+    std::chrono::duration<double> previewMaxAge_{0.75};
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     Snapshot status_;
+    DeviceStatus cameraStatus_;
+    DeviceStatus daqStatus_;
+    std::chrono::steady_clock::time_point idleChecksValidUntil_{};
+    std::uint64_t deviceGeneration_ = 0;
+    std::shared_ptr<const PreviewFrame> preview_;
+    std::chrono::steady_clock::time_point lastPreviewPublished_{};
+    std::uint64_t previewSequence_ = 0;
     bool ending_ = false;
     bool shutdown_ = false;
 };

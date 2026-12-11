@@ -4,11 +4,11 @@ The B&R PLC is the Modbus RTU client. The MGate connects to the AcquisitionContr
 
 | Table | Zero-based offset | Name | Meaning |
 |---|---:|---|---|
-| Holding | 0 | RunRequest | FC06 writes 1 to start or 0 to stop. FC03 reads the last accepted value and returns 0 before the first write. |
+| Holding | 0 | RunRequest | FC06 writes 1 to start or 0 to stop. FC03 reads the last accepted value, or 0 before a new handshake. |
 | Input | 0–3 | Voltage1–Voltage4 | Signed INT16 in hundredths of a volt. |
 | Input | 4–7 | Current1–Current4 | Signed INT16 in hundredths of an ampere. |
-| Input | 8 | AcquisitionStatus | 0 Initializing, 1 Ready, 2 Arming, 3 Recording, 4 Finalizing, 5 Fault, 6 Stopped. |
-| Input | 9 | ClearToMelt | 1 when Ready and an explicit RunRequest of 0 has been accepted. Otherwise 0. |
+| Input | 8 | AcquisitionStatus | 0 Initializing, 1 Ready, 2 Arming, 3 Recording, 4 Finalizing, 5 Fault, 6 Stopped, 7 Waiting for devices. |
+| Input | 9 | ClearToMelt | 1 after both idle devices have passed fresh checks and an explicit RunRequest of 0 has been accepted for the current handshake. Otherwise 0. |
 
 Use one **FC04, offset 0, quantity 10** for an atomic read. Decode measurement words as signed 16-bit two's complement and divide by 100. The reserved word `0x8000` (signed `-32768`) means unavailable. The server reports it outside Recording, before the first complete window, after 300 ms without a fresh completed window, or for a nonfinite or unrepresentable channel value. A valid zero means zero V or A.
 
@@ -16,10 +16,12 @@ Each window contains 100 ms of complete DAQ scans, or 1,000 scans at 10 kHz. The
 
 ## PLC sequence
 
-1. After controller startup, or after the operator recovers a fault, write 0 once. Wait for a successful fresh FC04 response with status Ready and ClearToMelt 1. Treat a failed or stale status read as no permission for a new melt.
+1. On startup, after Waiting for devices (7), or after operator fault recovery, wait for Ready (1), then write 0. Wait for a fresh FC04 response with Ready and ClearToMelt 1. Treat a failed or stale read as no permission for a new melt. A readback of 0 from the holding register does not substitute for the write.
 2. Write 1 to request a run. Read back status until Recording. A write acknowledgement means the controller accepted the request level. Recording confirms that the camera armed and the DAQ started.
 3. Poll the ten input registers at 10 Hz. Write 0 at melt end, then wait for Ready and ClearToMelt 1 before the next cycle. A duplicate of an accepted command has the same effect as a single write. An uninitialized or busy START receives exception 06 (server busy). A rejected write leaves the accepted request level intact. After reconnecting in an active melt, send the intended current request level. To stop the current run, write 0.
-4. If the EdgePC reports Fault, inhibit the next melt. A dropped connection during acquisition leaves the recording running. An operator can use local `END` while the link is down.
+4. If the EdgePC reports Fault, inhibit the next melt. Loss of the PLC communication link leaves recording running. An operator can use local `END` while that link is down. A camera or DAQ fault during a run preserves partial data and requires operator recovery.
+
+During an idle device outage the controller stays available and rejects START. After both devices return it discards prior request state and returns to Ready with clearance still low until the new zero write. If a final equipment check fails just after accepting START, the controller goes back to Waiting for devices without starting acquisition.
 
 A fault stays readable on Modbus after the acquisition worker finishes cleanup. The controller keeps a `.melt-inhibit` marker in the configured recording root. It also creates this marker before arming so a process interruption during a cycle leaves the system inhibited. Recovery uses the same recording root. Diagnose the fault using process output and the latest `run.json`, stop the process, and run it once with `--config FILE --ack-fault`. Successful camera initialization and DAQ login/configuration release the inhibit. The PLC must complete the zero handshake again. Keep `--ack-fault` out of automatic launch settings so a restart still requires an operator decision.
 

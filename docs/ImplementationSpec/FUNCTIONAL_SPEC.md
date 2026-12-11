@@ -4,26 +4,36 @@
 
 The PLC owns the melt interval. For local commissioning, START and END entered at the console stand in for its commands. The event source calls `Controller::submit` and can read a thread-safe `snapshot()` containing the state, directory and last finalized result. The Modbus TCP server submits PLC commands through the same interface and reads a separate typed snapshot with acquisition state and the latest complete V/I window. See the [PLC register contract and fault recovery procedure](MODBUS.md).
 
-One camera worker opens the C350 and applies its configuration at startup. It constructs, captures, finalizes, and destroys each DaqClockRecording on that thread. Each accepted START reserves a directory by exclusive directory creation. The controller constructs a fresh IdaqInterface with its fixed output path and arms the camera. Once arming succeeds, a DAQ worker commits the start under the event lock, calls startStreaming(), and monitors DAQ state. Manual mode with PFP1 export starts the sample clock as part of that call. There is no second external start edge.
+One camera worker opens the C350 and applies its configuration, then retains the camera session while it responds. It also runs a fresh idle DAQNavi login and configuration check, which opens no recording and starts no sampling clock. After each idle check finishes it schedules the next check two seconds later. The controller expires readiness four seconds after the start of the last successful check and rechecks both devices before it starts a run. It reopens the same camera by serial and reapplies settings after a lost link. A serial can also be set explicitly with the optional `camera.serial` configuration field.
+
+The worker constructs, captures, finalizes, and destroys each DaqClockRecording on its own thread. Once START passes the final equipment check, the controller reserves a fresh directory and arms the camera. A DAQ worker then commits the start under the event lock, calls startStreaming(), and monitors DAQ state. Manual mode with PFP1 export starts the sample clock in that call.
 
 | State | Behavior |
 |---|---|
-| Initializing | Load configuration and open/configure the camera. |
+| Initializing | Load configuration, open and configure the camera, and verify the DAQ. |
+| Waiting for devices | Retry an unavailable camera or DAQ with clearance low. Device status identifies which connection is offline. Return to Ready once both checks pass. |
 | Ready | Accept one START and reserve Arming immediately. |
 | Arming | Duplicate START is ignored. END before the DAQ start commitment cancels the cycle. END while the SDK start call is in flight requests an immediate stop. |
 | Recording | Published after successful DAQ start. The camera receives with bounded waits. A polling timeout is normal. END requests finalization once. |
 | Finalizing | Stop the DAQ and let its callback drain. Continue receiving camera frames during stop. After stop returns, read complete scan counts, call camera finish with that count, and persist the result. |
-| Ready, Fault, Stopped | A completed cycle or a clean pre-start cancellation can accept another START. A hardware or recording fault preserves available output and exits. Operator shutdown ends the process. |
+| Fault | Preserve available output and inhibit a new melt until operator recovery. A device returning after an in-run fault does not resume the run. |
+| Stopped | Operator shutdown ends the process. |
+
+After finalization or a clean cancellation, the controller rechecks the hardware before returning to Ready. In normal recording, short camera timeouts remain permissible. If frames stop, the controller checks the camera link. It also faults on stalled DAQ scan progress after the longer of three seconds or four configured section periods.
 
 ## Integrity and failure handling
 
 The initial run manifest marks the run incomplete. Finalization replaces the manifest by rename in the same directory. Run times are Unix milliseconds. The manifest includes resolved configuration, camera readbacks, complete DAQ scans, channel values, discarded partial values, overrun/cache overflow counts, expected/received/saved camera frames, frame-ID gaps, incomplete frames, and the camera library's matchesDaq result. DAQ rate and channel selection are the configuration passed to VIControl. A null device result means statistics were unavailable. An incomplete manifest without a final timestamp identifies an interrupted finalization.
 
-An arming error prevents DAQ start. DAQ start or acquisition errors trigger cleanup. A camera capture exception closes the recording inside c350, so the controller stops the DAQ and preserves the camera files without invoking finish on that closed object. A failed device stop or finish, an unaccepted count mismatch, discarded scan data, or operator shutdown during a run marks the result incomplete. The ordered errors identify the operation and message. If the final manifest cannot be written, the process reports the filesystem error and the last published manifest remains available.
+Stopping between channels can leave a partial final DAQ scan. The writer saves complete scans and reports the number of leftover values in `daq.partial_values_discarded` for information only.
+
+An arming error prevents DAQ start. DAQ start or acquisition errors trigger cleanup. A camera capture exception closes the recording inside c350, so the controller stops the DAQ and preserves the camera files without invoking finish on that closed object. A failed device stop or finish, an unaccepted count mismatch, a DAQ overrun or cache overflow, or operator shutdown during a run marks the result incomplete. The ordered errors identify the operation and message. If the final manifest cannot be written, the process reports the filesystem error and the last published manifest remains available.
 
 A surplus of one or two saved camera frames is reported as `camera.unpaired_trailing_frames` in `run.json` and as a console warning if every received frame was saved and the camera reports no incomplete frames or frame-ID discontinuities. All frames are retained. The manifest preserves the strict `camera.matches_daq` result as false for a surplus. Missing frames, larger surpluses, incomplete frames, and frame-ID discontinuities still mark the run incomplete.
 
 ## Hardware acceptance record
+
+**Pending check for idle reconnect.** With the physical melt output disabled, power-cycle the camera and DAQ independently while idle. Confirm that the UI shows the affected device, status is 7 with clearance low, and restoring both devices requires the fresh zero handshake. Repeat with both devices off at controller launch. During a bench recording, disconnect each device separately and check that the run is incomplete and the fault inhibit survives restoration and restart.
 
 **Deferred check — PFP1 clock timing at DAQ start and stop.** The wired test saved 1,502 consecutive camera frames for 150,177 V/I scans at a divisor of 100. Diagnostic runs estimated 47–89 more clock edges at the camera than complete V/I scans. During commissioning we treat a surplus of up to two frames as trailing. Its position is unverified.
 

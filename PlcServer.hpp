@@ -81,5 +81,6 @@ class PlcServer {
     PlcSettings config_;
     std::unique_ptr<Connection> connection_;
     std::optional<std::uint16_t> runRequest_;
+    std::uint64_t deviceGeneration_ = 0;
 };
 } // namespace acquisition
