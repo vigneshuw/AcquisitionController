@@ -1,0 +1,53 @@
+# B&R PLC interface through MGate MB3170-G2
+
+The B&R PLC is the Modbus RTU client. The MGate connects to the AcquisitionController Modbus TCP server on the EdgePC. The EdgePC updates its own input-register image from the DAQ. The PLC reads that image every 100 ms.
+
+| Table | Zero-based offset | Name | Meaning |
+|---|---:|---|---|
+| Holding | 0 | RunRequest | FC06 writes 1 to start or 0 to stop. FC03 reads the last accepted value and returns 0 before the first write. |
+| Input | 0–3 | Voltage1–Voltage4 | Signed INT16 in hundredths of a volt. |
+| Input | 4–7 | Current1–Current4 | Signed INT16 in hundredths of an ampere. |
+| Input | 8 | AcquisitionStatus | 0 Initializing, 1 Ready, 2 Arming, 3 Recording, 4 Finalizing, 5 Fault, 6 Stopped. |
+| Input | 9 | ClearToMelt | 1 when Ready and an explicit RunRequest of 0 has been accepted. Otherwise 0. |
+
+Use one **FC04, offset 0, quantity 10** for an atomic read. Decode measurement words as signed 16-bit two's complement and divide by 100. The reserved word `0x8000` (signed `-32768`) means unavailable. The server reports it outside Recording, before the first complete window, after 300 ms without a fresh completed window, or for a nonfinite or unrepresentable channel value. A valid zero means zero V or A.
+
+Each window contains 100 ms of complete DAQ scans, or 1,000 scans at 10 kHz. The mean uses CH0–CH3 for voltage and CH4–CH7 for current. Each channel uses the scale and offset in the configured electrode file. The supplied file uses `8 × input V` for electrode V and `75 × input V` for electrode A. The server exposes the latest complete window. Driver and RTU timing can cause a poll to see the same window twice or miss a window. The underlying scan file remains full rate. The driver's section size and LAN/RTU timing determine update latency.
+
+## PLC sequence
+
+1. After controller startup, or after the operator recovers a fault, write 0 once. Wait for a successful fresh FC04 response with status Ready and ClearToMelt 1. Treat a failed or stale status read as no permission for a new melt.
+2. Write 1 to request a run. Read back status until Recording. A write acknowledgement means the controller accepted the request level. Recording confirms that the camera armed and the DAQ started.
+3. Poll the ten input registers at 10 Hz. Write 0 at melt end, then wait for Ready and ClearToMelt 1 before the next cycle. A duplicate of an accepted command has the same effect as a single write. An uninitialized or busy START receives exception 06 (server busy). A rejected write leaves the accepted request level intact. After reconnecting in an active melt, send the intended current request level. To stop the current run, write 0.
+4. If the EdgePC reports Fault, inhibit the next melt. A dropped connection during acquisition leaves the recording running. An operator can use local `END` while the link is down.
+
+A fault stays readable on Modbus after the acquisition worker finishes cleanup. The controller keeps a `.melt-inhibit` marker in the configured recording root. It also creates this marker before arming so a process interruption during a cycle leaves the system inhibited. Recovery uses the same recording root. Diagnose the fault using process output and the latest `run.json`, stop the process, and run it once with `--config FILE --ack-fault`. Successful camera initialization and DAQ login/configuration release the inhibit. The PLC must complete the zero handshake again. Keep `--ack-fault` out of automatic launch settings so a restart still requires an operator decision.
+
+## Commission the gateway
+
+1. Copy `case2.plc.example.json` alongside it. Set the recording root to a writable SSD directory and `modbus.bind_address` to the EdgePC Ethernet IP facing the MGate. The example binds to loopback for local testing. It uses TCP port 1502 and Unit ID 1. Keep the calibration path pointing to the appropriate electrode file if you move the configuration.
+2. In the MGate web console select Transparent mode with **Serial Port 1** on the clients side and **TCP/IP** on the servers side. Set Serial Port 1 to RS-232 and Modbus RTU. Match the PLC's baud rate, parity, stop bits, and flow control. In Modbus ID routing, route the PLC's RTU station to the EdgePC's configured TCP IP and port, using Unit ID 1 on the TCP leg with the sample configuration. [Moxa configuration guide](https://www.moxa.com/getmedia/911aeb9a-60eb-437e-8b64-5693e9396a86/moxa-mgate-mb3170-g2-mb3270-g2-mb3470-g2-series-manual-v1.1.pdf#page=75)
+3. Run AcquisitionController with that configuration. Use the PLC to read the two status words, then complete the zero handshake. Confirm that the selected RS-232 settings support the ten-register read at a 100 ms polling interval using the MGate Traffic Monitor and PLC diagnostics.
+4. On the bench, run two cycles and compare stable input values in the PLC to calibrated means computed from the corresponding `vi.bin` scans. Verify START, STOP, Ready/ClearToMelt, reconnect during Recording, and fault visibility and inhibit. Verify operator recovery reinitializes both devices before the next cycle.
+
+## Bench test with synthetic V/I
+
+Build and run the **AcquisitionPlcBench** target. This target uses the same Modbus server and acquisition state machine as the production controller. It links synthetic devices and writes a `run.json` for each accepted cycle in a fresh temporary directory printed at startup.
+
+1. Copy `case2.plc.bench.json` alongside the original. Set `modbus.bind_address` to the EdgePC Ethernet IP the MGate routes to. Keep the TCP port and Unit ID aligned with the active MGate route. The example uses loopback, port 1502, and Unit ID 1.
+2. Build and launch from the Firmware directory. In CLion select **AcquisitionPlcBench** and pass the same `--config` argument.
+
+   ```sh
+   cmake --build AcquisitionController/cmake-build-debug --target AcquisitionPlcBench
+   ./AcquisitionController/cmake-build-debug/AcquisitionPlcBench --config AcquisitionController/case2.plc.bench.json
+   ```
+
+3. With the PLC's physical melt output disabled for the bench test, have it write FC06 value 0 to holding offset 0. Read FC04 offset 0, count 10. Expect status 1, ClearToMelt 1, and eight unavailable values.
+4. Write FC06 value 1. Expect Arming (2), then Recording (3), with ClearToMelt 0. After the first synthetic window, the registers alternate between the following patterns every 100 ms with the supplied calibration. Polls may repeat or skip a pattern depending on timing.
+
+   | Register values in engineering units | Pattern A | Pattern B |
+   |---|---|---|
+   | V1, V2, V3, V4 | 8.00, 16.00, 24.00, 32.00 V | 8.08, 16.08, 24.08, 32.08 V |
+   | I1, I2, I3, I4 | 37.50, 75.00, 112.50, 150.00 A | 38.25, 75.75, 113.25, 150.75 A |
+
+5. Write FC06 value 0. Expect Finalizing (4), then Ready (1) and ClearToMelt 1. Verify the terminal reports a completed cycle and the run manifest contains `"synthetic": true` in its settings. Repeat START and STOP to check that a second cycle gets a new run directory. Keep one EdgePC server bound to the MGate's destination address and port.

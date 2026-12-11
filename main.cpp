@@ -1,9 +1,11 @@
 #include "Devices.hpp"
+#include "PlcServer.hpp"
 #include <cerrno>
 #include <csignal>
 #include <future>
 #include <iostream>
 #include <poll.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace acquisition;
@@ -12,12 +14,14 @@ namespace {
 volatile std::sig_atomic_t interrupted = 0;
 void signalStop(int) { interrupted = 1; }
 
-void command(Controller &controller, std::string line) {
+void command(Controller &controller, std::string line, bool plcMode) {
     if (!line.empty() && line.back() == '\r')
         line.pop_back();
     if (line == "STATUS") {
         const auto status = controller.snapshot();
         std::cout << name(status.state) << ' ' << status.run << std::endl;
+    } else if (line == "START" && plcMode) {
+        std::cout << "START is controlled by the PLC." << std::endl;
     } else if (line == "START" || line == "END") {
         const auto event = line == "START" ? Event::Start : Event::End;
         if (!controller.submit(event))
@@ -25,10 +29,28 @@ void command(Controller &controller, std::string line) {
     } else if (!line.empty())
         std::cerr << "Use START, END, or STATUS\n";
 }
-void console(Controller &controller, std::future<void> &worker) {
+void console(Controller &controller, std::future<void> &worker, std::future<void> &network) {
+    const bool plcMode = network.valid();
+    bool inputOpen = true;
     std::string line;
-    while (!interrupted && worker.wait_for(0ms) != std::future_status::ready) {
-        pollfd fd{STDIN_FILENO, POLLIN, 0};
+    while (!interrupted) {
+        if (worker.valid() && worker.wait_for(0ms) == std::future_status::ready) {
+            try {
+                worker.get();
+            } catch (const std::exception &error) {
+                if (!plcMode)
+                    throw;
+                std::cerr << "Acquisition worker: " << error.what() << std::endl;
+            }
+            // Keep Modbus available after a hardware fault so the PLC can read the inhibit.
+            if (!plcMode)
+                return;
+        }
+        if (plcMode && network.wait_for(0ms) == std::future_status::ready) {
+            network.get();
+            return;
+        }
+        pollfd fd{inputOpen ? STDIN_FILENO : -1, POLLIN, 0};
         const int ready = ::poll(&fd, 1, 50);
         if (ready < 0 && errno == EINTR)
             continue;
@@ -42,11 +64,16 @@ void console(Controller &controller, std::future<void> &worker) {
             continue;
         if (n < 0)
             throw std::system_error(errno, std::generic_category(), "read stdin");
-        if (n == 0)
-            break;
+        if (n == 0) {
+            if (!plcMode)
+                break;
+            // Headless PLC mode continues serving after stdin closes.
+            inputOpen = false;
+            continue;
+        }
         for (ssize_t i = 0; i < n; ++i) {
             if (buf[i] == '\n') {
-                command(controller, line);
+                command(controller, line, plcMode);
                 line.clear();
             } else if (line.size() < 256)
                 line += buf[i];
@@ -55,27 +82,50 @@ void console(Controller &controller, std::future<void> &worker) {
 }
 } // namespace
 int main(int argc, char **argv) {
-    if (argc != 3 || std::string_view(argv[1]) != "--config") {
-        std::cerr << "Usage: AcquisitionController --config FILE\n";
+    const bool acknowledge = argc == 4 && std::string_view(argv[3]) == "--ack-fault";
+    if ((argc != 3 && !acknowledge) || std::string_view(argv[1]) != "--config") {
+        std::cerr << "Usage: " << argv[0] << " --config FILE [--ack-fault]\n";
         return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;
     }
     try {
         std::signal(SIGINT, signalStop);
         std::signal(SIGTERM, signalStop);
         const auto settings = loadSettings(argv[2]);
-        Controller controller(settings.at("ssd_root").get<std::string>(), settings);
-        auto worker = std::async(std::launch::async, [&] { serveHardware(controller, settings); });
+        const bool plcMode = settings.contains("modbus");
+        if (acknowledge && !plcMode)
+            throw std::invalid_argument("--ack-fault requires PLC mode");
+        Controller controller(settings.at("ssd_root").get<std::string>(), settings, plcMode, acknowledge);
+        std::unique_ptr<PlcServer> server;
+        std::future<void> network;
+        std::jthread networkThread;
+        if (plcMode) {
+            server = std::make_unique<PlcServer>(controller, loadPlcSettings(settings.at("modbus")));
+            std::cout << "Modbus TCP listening on port " << server->port() << std::endl;
+            std::packaged_task<void(std::stop_token)> task([&](std::stop_token stop) { server->serve(stop); });
+            network = task.get_future();
+            networkThread = std::jthread([task = std::move(task)](std::stop_token stop) mutable { task(stop); });
+        }
+        auto worker = std::async(std::launch::async, [&] {
+            try {
+                serveAcquisition(controller, settings);
+            } catch (...) {
+                if (controller.plcSnapshot().state != State::Fault)
+                    controller.initializationFailed();
+                throw;
+            }
+        });
         try {
-            console(controller, worker);
+            console(controller, worker, network);
         } catch (...) {
             controller.submit(Event::Shutdown);
             throw;
         }
         controller.submit(Event::Shutdown);
-        worker.get();
+        if (worker.valid())
+            worker.get();
         return controller.snapshot().state == State::Fault ? 1 : 0;
     } catch (const std::exception &e) {
-        std::cerr << "AcquisitionController: " << e.what() << '\n';
+        std::cerr << fs::path(argv[0]).filename().string() << ": " << e.what() << '\n';
         return 1;
     }
 }

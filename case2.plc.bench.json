@@ -1,0 +1,8 @@
+{
+  "modbus": {
+    "bind_address": "192.168.127.10",
+    "port": 1502,
+    "unit_id": 1,
+    "calibration": "../IDAQ974-VIControl/tests/vi_monitor_config.json"
+  }
+}

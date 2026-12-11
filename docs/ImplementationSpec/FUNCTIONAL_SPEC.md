@@ -2,7 +2,7 @@
 
 ## Ownership and timing
 
-The PLC owns the melt interval. For local commissioning, START and END entered at the console stand in for its commands. The event source calls `Controller::submit` and can read a thread-safe `snapshot()` containing the state, directory and last finalized result. A future Modbus TCP server on the EdgePC can use these entry points once the PLC register map, request identifiers, and connection settings are agreed. The transport will have to correlate retransmissions across completed cycles using those identifiers.
+The PLC owns the melt interval. For local commissioning, START and END entered at the console stand in for its commands. The event source calls `Controller::submit` and can read a thread-safe `snapshot()` containing the state, directory and last finalized result. The Modbus TCP server submits PLC commands through the same interface and reads a separate typed snapshot with acquisition state and the latest complete V/I window. See the [PLC register contract and fault recovery procedure](MODBUS.md).
 
 One camera worker opens the C350 and applies its configuration at startup. It constructs, captures, finalizes, and destroys each DaqClockRecording on that thread. Each accepted START reserves a directory by exclusive directory creation. The controller constructs a fresh IdaqInterface with its fixed output path and arms the camera. Once arming succeeds, a DAQ worker commits the start under the event lock, calls startStreaming(), and monitors DAQ state. Manual mode with PFP1 export starts the sample clock as part of that call. There is no second external start edge.
 

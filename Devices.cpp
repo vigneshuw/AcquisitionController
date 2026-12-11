@@ -1,6 +1,7 @@
 #include "Devices.hpp"
 #include "DaqClockRecording.hpp"
 #include "idaq_interface.h"
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <limits>
@@ -29,6 +30,7 @@ IdaqConfig daqConfig(const Json &d) {
     c.channelCount = integer<int>(d, "channels", 1);
     c.sectionLength = integer<int>(d, "section_length", 1);
     c.clockRate = positive(d, "sample_rate_hz");
+    // Case 2 starts and stops the DAQ in software and clocks the camera from PFP1.
     c.acquisitionMode = AcquisitionMode::Manual;
     c.exportSampleClockOnPfp1 = true;
     c.streaming.enabled = false;
@@ -88,6 +90,7 @@ class Cavitar final : public Camera {
         cameraCall([&] { recording_->captureOne(std::chrono::milliseconds(20)); });
     }
     Json finish(std::uint64_t scans) override {
+        // Keep finalization and destruction on the camera worker, including when finish throws.
         auto recording = std::move(recording_);
         auto s = cameraCall([&] { return recording->finish(scans); });
         return {{"expected_frames", s.expectedFrames},
@@ -115,6 +118,14 @@ class VI final : public Daq {
         if (device_.state() == IdaqState::Failed)
             throw std::runtime_error(device_.lastError());
     }
+    std::optional<Telemetry> telemetry() const override {
+        const auto window = device_.latestScanAverage();
+        if (!window || window->channels.size() != 8)
+            return std::nullopt;
+        Telemetry reading{{}, window->receivedAt, window->sequence};
+        std::copy(window->channels.begin(), window->channels.end(), reading.means.begin());
+        return reading;
+    }
     Json counts() const override {
         return {{"scans", device_.framesLogged()},
                 {"values", device_.valuesLogged()},
@@ -136,23 +147,42 @@ Json loadSettings(const fs::path &file) {
         field = (fs::absolute(file).parent_path() / path).lexically_normal().string();
     };
     resolve(config.at("ssd_root"));
+    if (config.contains("modbus"))
+        resolve(config.at("modbus").at("calibration"));
     auto &d = config.at("daq");
     resolve(d.at("profile"));
-    if (!fs::is_regular_file(d.at("profile").get<std::string>()))
-        throw std::runtime_error("Missing DAQNavi profile: " + d.at("profile").get<std::string>());
     d["mode"] = "Manual";
     d["pfp1_clock"] = true;
     d["zmq_enabled"] = false;
     config.at("camera")["illumination"] = false;
     return config;
 }
-void serveHardware(Controller &controller, const Json &settings) try {
-    const auto config = daqConfig(settings.at("daq"));
+void serveAcquisition(Controller &controller, const Json &settings) try {
+    const auto profile = settings.at("daq").at("profile").get<std::string>();
+    if (!fs::is_regular_file(profile))
+        throw std::runtime_error("Missing DAQNavi profile: " + profile);
+    auto config = daqConfig(settings.at("daq"));
+    const bool plcMode = settings.contains("modbus");
+    if (plcMode) {
+        const double scans = config.clockRate / 10.0;
+        if (config.startChannel != 0 || config.channelCount != 8 || scans < 1 ||
+            scans > std::numeric_limits<int>::max() || scans != std::floor(scans))
+            throw std::invalid_argument("Modbus requires CH0–CH7 and an integral number of scans per 100 ms");
+        // Use complete scan counts for each 100 ms window so averaging spans driver callbacks.
+        config.averageWindowScans = static_cast<std::size_t>(scans);
+    }
     Cavitar camera(settings.at("camera"), config.clockRate);
     controller.serve(camera, [&](const fs::path &output) {
         auto run = config;
         run.outputPath = output;
         return std::make_unique<VI>(std::move(run));
+    }, [&] {
+        if (plcMode) {
+            // Probe the DAQ before reporting Ready without starting its sample clock.
+            IdaqInterface daq(config);
+            if (!daq.initializeIdle())
+                throw std::runtime_error("DAQ initialization: " + daq.lastError());
+        }
     });
 } catch (BGAPI2::Exceptions::IException &error) {
     throw std::runtime_error(std::string(error.GetFunctionName().get()) + ": " +

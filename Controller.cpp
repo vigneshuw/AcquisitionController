@@ -3,6 +3,10 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace acquisition {
 using namespace std::chrono_literals;
@@ -26,6 +30,7 @@ void persist(const fs::path &dir, const Json &result) {
     out.open(dir / "run.json.tmp");
     out << result.dump(2) << '\n';
     out.close();
+    // Publish the complete manifest in one rename so readers see a whole JSON document.
     fs::rename(dir / "run.json.tmp", dir / "run.json");
 }
 } // namespace
@@ -48,11 +53,50 @@ const char *name(State state) {
     }
     return "Unknown";
 }
-Controller::Controller(fs::path root, Json settings)
-    : root_(std::move(root)), settings_(std::move(settings)) {}
+Controller::Controller(fs::path root, Json settings, bool plcMode, bool acknowledge)
+    : acknowledge_(acknowledge), root_(std::move(root)), settings_(std::move(settings)) {
+    if (!plcMode)
+        return;
+    storageLock_ = ::open((root_ / ".plc-controller.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (storageLock_ == -1)
+        throw std::system_error(errno, std::generic_category(), "Opening PLC controller lock");
+    if (::flock(storageLock_, LOCK_EX | LOCK_NB) == -1) {
+        const int error = errno;
+        ::close(storageLock_);
+        throw std::system_error(error, std::generic_category(), "Locking PLC recording root");
+    }
+}
+Controller::~Controller() {
+    if (storageLock_ != -1)
+        ::close(storageLock_);
+}
+fs::path Controller::inhibitPath() const {
+    return root_ / ".melt-inhibit";
+}
+void Controller::setInhibit(bool active) {
+    if (storageLock_ == -1)
+        return;
+    if (active) {
+        const int file = ::open(inhibitPath().c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+        if (file == -1)
+            throw std::system_error(errno, std::generic_category(), "Creating melt inhibit");
+        ::close(file);
+    } else {
+        fs::remove(inhibitPath());
+    }
+    // Sync the directory entry so the marker survives a restart.
+    const int dir = ::open(root_.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (dir == -1)
+        throw std::system_error(errno, std::generic_category(), "Opening melt inhibit directory");
+    const int result = ::fsync(dir);
+    const int error = errno;
+    ::close(dir);
+    if (result != 0)
+        throw std::system_error(error, std::generic_category(), "Synchronizing melt inhibit");
+}
 
 bool Controller::submit(Event event) {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (shutdown_)
         return false;
     if (event == Event::Start) {
@@ -60,6 +104,7 @@ bool Controller::submit(Event event) {
             return false;
         status_.state = State::Arming;
         status_.run.clear();
+        telemetry_.reset();
         ending_ = false;
     } else if (event == Event::End) {
         if (ending_ || (status_.state != State::Arming && status_.state != State::Recording))
@@ -76,13 +121,43 @@ Snapshot Controller::snapshot() const {
     std::lock_guard lock(mutex_);
     return status_;
 }
-void Controller::serve(Camera &camera, const MakeDaq &makeDaq) try {
+PlcSnapshot Controller::plcSnapshot() const {
+    std::lock_guard lock(mutex_);
+    if (faulted_ || status_.state == State::Fault)
+        return {State::Fault, std::nullopt};
+    if (shutdown_ && (status_.state == State::Initializing || status_.state == State::Ready))
+        return {State::Stopped, std::nullopt};
+    return {status_.state, telemetry_};
+}
+void Controller::initializationFailed() {
+    {
+        std::lock_guard lock(mutex_);
+        faulted_ = true;
+        status_.state = State::Fault;
+    }
+    setInhibit(true);
+}
+void Controller::serve(Camera &camera, const MakeDaq &makeDaq,
+                       const std::function<void()> &checkDaq) try {
     if (!fs::is_directory(root_))
         throw std::runtime_error("Recording root must exist: " + root_.string());
+    const bool inhibited = storageLock_ != -1 && fs::exists(inhibitPath());
+    if (inhibited && !acknowledge_) {
+        std::lock_guard lock(mutex_);
+        status_.state = State::Fault;
+        std::cerr << "Melt inhibited. Restart with --ack-fault after operator recovery." << std::endl;
+        return;
+    }
     const auto applied = camera.initialize();
+    if (checkDaq)
+        checkDaq();
+    // Both hardware checks must succeed before acknowledging the persisted inhibit.
+    if (inhibited)
+        setInhibit(false);
     std::unique_lock lock(mutex_);
     status_.state = State::Ready;
-    std::cout << "Ready. Enter START or END." << std::endl;
+    std::cout << (storageLock_ == -1 ? "Ready. Enter START or END." : "Ready for PLC commands.")
+              << std::endl;
     while (true) {
         changed_.wait(lock, [&] { return shutdown_ || status_.state == State::Arming; });
         if (status_.state != State::Arming)
@@ -95,12 +170,13 @@ void Controller::serve(Camera &camera, const MakeDaq &makeDaq) try {
     }
     status_.state = State::Stopped;
 } catch (...) {
-    std::lock_guard lock(mutex_);
-    status_.state = State::Fault;
+    initializationFailed();
     throw;
 }
 
 void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &applied) {
+    // A process interruption after arming must leave the next melt inhibited.
+    setInhibit(true);
     auto dir = reserve(root_);
     Json result = {{"run_id", dir.filename().string()},
                    {"started_unix_ms", nowMs()},
@@ -120,6 +196,8 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
     auto fail = [&](const char *operation, const std::string &detail) {
         std::lock_guard lock(mutex_);
         errors.push_back({{"operation", operation}, {"detail", detail}});
+        // Publish Fault to the PLC immediately while the device workers finish cleanup.
+        faulted_ = true;
         ending_ = true;
         changed_.notify_all();
     };
@@ -131,6 +209,7 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
     try {
         daq = makeDaq(dir / "vi.bin");
         operation = "camera.arm";
+        // Starting the DAQ also starts PFP1, so arm the camera before launching the DAQ worker.
         camera.arm(dir);
         armed = true;
         operation = "daq.worker";
@@ -153,7 +232,10 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
                     changed_.wait_for(lock, 20ms, [&] { return ending_; });
                     lock.unlock();
                     daq->check();
+                    const auto latest = daq->telemetry();
                     lock.lock();
+                    if (latest && (!telemetry_ || latest->sequence != telemetry_->sequence))
+                        telemetry_ = latest;
                 }
                 lock.unlock();
             } catch (const std::exception &e) {
@@ -168,9 +250,11 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
             } catch (const std::exception &e) {
                 fail("daq.stop", e.what());
             }
+            // stop() drains the final scans. This count is the camera's finalization reference.
             counts = daq->counts();
         });
         operation = "camera.capture";
+        // The camera keeps draining frames while the DAQ worker stops and flushes the file.
         while (worker.wait_for(0ms) != std::future_status::ready) {
             try {
                 camera.capture();
@@ -229,7 +313,7 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
     if (!counts.is_null() && (counts.at("overruns") != 0 || counts.at("cache_overflows") != 0 ||
                               counts.at("partial_values_discarded") != 0))
         fail("daq.integrity", "Lost or discarded scan data");
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (shutdown_)
         errors.push_back({{"operation", "shutdown"}, {"detail", "Operator shutdown during cycle"}});
     else if (counts.is_null() && errors.empty())
@@ -237,9 +321,15 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
     result["ended_unix_ms"] = nowMs();
     result["errors"] = errors;
     result["complete"] = errors.empty();
-    persist(dir, result);
-    status_.lastResult = result;
     const bool fault = !errors.empty() && errors.front().at("operation") != "start.cancelled";
+    faulted_ = fault;
+    // Keep state readable during disk I/O and publish Ready only after finalization.
+    lock.unlock();
+    persist(dir, result);
+    if (!fault)
+        setInhibit(false);
+    lock.lock();
+    status_.lastResult = result;
     status_.state = fault ? State::Fault : State::Ready;
     std::cout << dir << " complete=" << result["complete"] << " errors=" << errors.dump()
               << " warnings=" << result["warnings"].dump()
