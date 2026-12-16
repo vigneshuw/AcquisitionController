@@ -7,14 +7,26 @@ The B&R PLC is the Modbus RTU client. The MGate connects to the AcquisitionContr
 | Holding | 0 | RunRequest | FC06 writes 1 to start or 0 to stop. FC03 reads the last accepted value, or 0 before a new handshake. |
 | Input | 0–3 | Voltage1–Voltage4 | Signed INT16 in hundredths of a volt. |
 | Input | 4–7 | Current1–Current4 | Signed INT16 in hundredths of an ampere. |
-| Input | 8 | AcquisitionStatus | 0 Initializing, 1 Ready, 2 Arming, 3 Recording, 4 Finalizing, 5 Fault, 6 Stopped, 7 Waiting for devices. |
-| Input | 9 | ClearToMelt | 1 after both idle devices have passed fresh checks and an explicit RunRequest of 0 has been accepted for the current handshake. Otherwise 0. |
+| Input | 8 | AcquisitionStatus | 0 Initializing, 1 Ready, 2 Arming, 3 Recording, 4 Finalizing, 5 Fault, 6 Stopped, 7 Waiting for devices, 8 Waiting for operator. |
+| Input | 9 | ClearToMelt | In operator approval mode, 1 during the approved recording. In bench mode, 1 when Ready with a fresh device check and an accepted zero. |
 
 Use one **FC04, offset 0, quantity 10** for an atomic read. Decode measurement words as signed 16-bit two's complement and divide by 100. The reserved word `0x8000` (signed `-32768`) means unavailable. The server reports it outside Recording, before the first complete window, after 300 ms without a fresh completed window, or for a nonfinite or unrepresentable channel value. A valid zero means zero V or A.
 
 Each window contains 100 ms of complete DAQ scans, or 1,000 scans at 10 kHz. The mean uses CH0–CH3 for voltage and CH4–CH7 for current. Each channel uses the scale and offset in the configured electrode file. The supplied file uses `8 × input V` for electrode V and `75 × input V` for electrode A. The server exposes the latest complete window. Driver and RTU timing can cause a poll to see the same window twice or miss a window. The underlying scan file remains full rate. The driver's section size and LAN/RTU timing determine update latency.
 
-## PLC sequence
+## Operator approval sequence
+
+Select `modbus.handshake = "operator_approval_v1"` with the UI enabled. The supplied `case2.operator.json` uses the hardware bench addresses, recording SSD and laser-off setting. An omitted handshake selects the original bench protocol.
+
+1. At Ready, write FC06 offset 0 = 0 and confirm FC04 input offsets 8 and 9 read `1 / 0` together.
+2. **Request Melt** writes 1. The EdgePC holds `8 / 0` while polling device health. An explicit zero cancels the pending request. Duplicate ones retain its identity.
+3. Submit the operator form for this request. An accepted submission transitions to `2 / 0`. The controller persists the metadata, arms the camera and starts the DAQ. A successful start produces `3 / 1`. The separate **Start Melting** action and physical interlocks belong to the PLC.
+4. For an arc-off test, observe clearance with the physical arc output isolated and **Start Melting** off. Turn **Request Melt** off. FC06 zero immediately withdraws clearance. Expect `4 / 0` during finalization and `1 / 0` after fresh device checks. A short intermediate state can fall between PLC polls.
+5. A pending request expires on device loss or controller restart. After recovery, write zero when Ready before making a new request. A recording fault latches state 5. A failed or stale PLC read blocks physical start.
+
+For a DAQ-only dry run with arc power isolated, launch `case2.operator-daq-only.json`. The same handshake delivers real V/I samples and clearance after DAQ start. The camera is skipped, and the controller leaves the PFP1 camera clock off. The UI labels the mode, and the recording manifest and `melt.json` identify the test. Restart with `case2.operator.json` to require the camera for the next run.
+
+## Bench PLC sequence
 
 1. On startup, after Waiting for devices (7), or after operator fault recovery, wait for Ready (1), then write 0. Wait for a fresh FC04 response with Ready and ClearToMelt 1. Treat a failed or stale read as no permission for a new melt. A readback of 0 from the holding register does not substitute for the write.
 2. Write 1 to request a run. Read back status until Recording. A write acknowledgement means the controller accepted the request level. Recording confirms that the camera armed and the DAQ started.

@@ -1,4 +1,5 @@
 #include "ManualOpsServer.hpp"
+#include "MeltDetails.hpp"
 #include <array>
 #include <fstream>
 #include <httplib.h>
@@ -20,6 +21,7 @@ Json deviceJson(const DeviceStatus &device) {
     case DeviceConnection::Acquiring: connection = "acquiring"; break;
     case DeviceConnection::Offline: connection = "offline"; break;
     case DeviceConnection::Fault: connection = "fault"; break;
+    case DeviceConnection::Skipped: connection = "skipped"; break;
     }
     return {{"connection", connection}, {"error", device.error}};
 }
@@ -42,7 +44,7 @@ struct ManualOpsServer::Server {
     ~Server() { http.stop(); }
 };
 
-ManualOpsServer::ManualOpsServer(const Controller &controller, const Json &settings,
+ManualOpsServer::ManualOpsServer(Controller &controller, const Json &settings,
                                  const fs::path &configFile)
     : server_(std::make_unique<Server>()) {
     const auto &config = settings.at("manual_ops_ui");
@@ -66,7 +68,7 @@ ManualOpsServer::ManualOpsServer(const Controller &controller, const Json &setti
     http.set_read_timeout(1s);
     http.set_write_timeout(1s);
     http.set_keep_alive_timeout(1);
-    http.set_payload_max_length(4096);
+    http.set_payload_max_length(65536);
     http.set_default_headers({
         {"Cache-Control", "no-store"},
         {"Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'none'"},
@@ -90,10 +92,36 @@ ManualOpsServer::ManualOpsServer(const Controller &controller, const Json &setti
     }
     http.Get("/api/status", [&controller, synthetic](const auto &, auto &response) {
         const auto status = controller.operatorSnapshot();
-        const Json body = {{"state", name(status.state)}, {"run_id", status.runId},
+        Json body = {{"state", name(status.state)}, {"run_id", status.runId},
                            {"camera", deviceJson(status.camera)}, {"daq", deviceJson(status.daq)},
-                           {"synthetic", synthetic}};
+                           {"synthetic", synthetic}, {"operator_approval", status.operatorApproval},
+                           {"request_id", status.requestId}};
+        if (status.operatorApproval)
+            body["clear_to_melt"] = status.state == State::Recording;
         response.set_content(body.dump(-1, ' ', false, Json::error_handler_t::replace), "application/json");
+    });
+    http.Post("/api/melt", [&controller, host](const httplib::Request &req, httplib::Response &res) {
+        const auto error = [&](int code, const std::string &message) {
+            res.status = code;
+            res.set_content(Json{{"error", message}}.dump(), "application/json");
+        };
+        if (req.has_header("Origin") && req.get_header_value("Origin") != "http://" + host)
+            return error(403, "Invalid submission origin");
+        if (req.get_header_value("Content-Type") != "application/json")
+            return error(415, "Expected application/json");
+        try {
+            const auto payload = Json::parse(req.body);
+            auto id = payload.at("request_id").get<std::string>();
+            const auto details = validateMeltDetails(payload);
+            if (!controller.approve(id, details))
+                return error(409, "This request is no longer waiting for these details");
+            res.status = 202;
+            res.set_content(Json{{"request_id", id}}.dump(), "application/json");
+        } catch (const Json::exception &) {
+            error(400, "Missing or invalid melt fields");
+        } catch (const std::invalid_argument &e) {
+            error(400, e.what());
+        }
     });
     http.Get("/api/preview/frame", [&controller](const auto &request, auto &response) {
         const auto frame = controller.previewFrame();

@@ -2,9 +2,11 @@
 
 ## Ownership and timing
 
+Before each idle DAQ login and each run, the controller validates the selected Navigator XML against the acquisition settings. The operator profile uses channels 0–7, the internal 10 kHz clock, Trigger and Trigger1 set to None, section length 2048, section count 0, and one cycle. After Prepare, the driver checks the applied acquisition settings. The camera mode preserves PFP0 and configures only PFP1 as the AI clock output. DAQ-only mode skips pin configuration.
+
 The PLC owns the melt interval. For local commissioning, START and END entered at the console stand in for its commands. The event source calls `Controller::submit` and can read a thread-safe `snapshot()` containing the state, directory and last finalized result. The Modbus TCP server submits PLC commands through the same interface and reads a separate typed snapshot with acquisition state and the latest complete V/I window. See the [PLC register contract and fault recovery procedure](MODBUS.md).
 
-One camera worker opens the C350 and applies its configuration, then retains the camera session while it responds. It also runs a fresh idle DAQNavi login and configuration check, which opens no recording and starts no sampling clock. After each idle check finishes it schedules the next check two seconds later. The controller expires readiness four seconds after the start of the last successful check and rechecks both devices before it starts a run. It reopens the same camera by serial and reapplies settings after a lost link. A serial can also be set explicitly with the optional `camera.serial` configuration field.
+One camera worker opens the C350 and applies its configuration, then retains the camera session while it responds. It also runs a fresh idle DAQNavi login and configuration check, which opens no recording and starts no sampling clock. Idle check rounds start two seconds apart when they complete within that interval. The DAQ probe runs first so the camera gets checked after the longer DAQNavi session. Readiness expires eight seconds after the oldest successful result when DAQ checks are enabled and four seconds for camera-only checks. An explicit failed check drops readiness immediately. The controller rechecks the required devices before it starts a run. It reopens the same camera by serial and reapplies settings after a lost link. A serial can also be set explicitly with the optional `camera.serial` configuration field.
 
 The worker constructs, captures, finalizes, and destroys each DaqClockRecording on its own thread. Once START passes the final equipment check, the controller reserves a fresh directory and arms the camera. A DAQ worker then commits the start under the event lock, calls startStreaming(), and monitors DAQ state. Manual mode with PFP1 export starts the sample clock in that call.
 
@@ -12,7 +14,8 @@ The worker constructs, captures, finalizes, and destroys each DaqClockRecording 
 |---|---|
 | Initializing | Load configuration, open and configure the camera, and verify the DAQ. |
 | Waiting for devices | Retry an unavailable camera or DAQ with clearance low. Device status identifies which connection is offline. Return to Ready once both checks pass. |
-| Ready | Accept one START and reserve Arming immediately. |
+| Ready | Accept a PLC request and enter Waiting for operator in operator approval mode. Bench and console starts go directly to Arming. |
+| Waiting for operator | Maintain idle device checks and hold clearance low. Accept valid details for the active request, or cancel on END or device loss. |
 | Arming | Duplicate START is ignored. END before the DAQ start commitment cancels the cycle. END while the SDK start call is in flight requests an immediate stop. |
 | Recording | Published after successful DAQ start. The camera receives with bounded waits. A polling timeout is normal. END requests finalization once. |
 | Finalizing | Stop the DAQ and let its callback drain. Continue receiving camera frames during stop. After stop returns, read complete scan counts, call camera finish with that count, and persist the result. |

@@ -18,7 +18,9 @@ constexpr auto previewInterval = 33'333'334ns;
 constexpr unsigned maxPreviewWidth = 960;
 constexpr unsigned maxPreviewHeight = 720;
 constexpr auto idleCheckInterval = 2s;
-constexpr auto idleCheckValidity = 4s;
+constexpr auto cameraIdleCheckValidity = 4s;
+// A healthy DAQNavi login, configuration and teardown can take over five seconds.
+constexpr auto daqIdleCheckValidity = 8s;
 
 auto nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -33,14 +35,31 @@ fs::path reserve(const fs::path &root) {
             return path;
     }
 }
-void persist(const fs::path &dir, const Json &result) {
+void syncPath(const fs::path &path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        throw std::system_error(errno, std::generic_category(), path.string());
+    const int rc = ::fsync(fd);
+    const int error = errno;
+    ::close(fd);
+    if (rc < 0)
+        throw std::system_error(error, std::generic_category(), path.string());
+}
+
+void persist(const fs::path &dir, const Json &result, std::string filename = "run.json") {
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
-    out.open(dir / "run.json.tmp");
+    const auto temp = dir / (filename + ".tmp");
+    out.open(temp);
     out << result.dump(2) << '\n';
     out.close();
     // Publish the complete manifest in one rename so readers see a whole JSON document.
-    fs::rename(dir / "run.json.tmp", dir / "run.json");
+    if (filename == "melt.json") syncPath(temp);
+    fs::rename(temp, dir / filename);
+    if (filename == "melt.json") {
+        syncPath(dir);
+        syncPath(dir.parent_path());
+    }
 }
 } // namespace
 const char *name(State state) {
@@ -59,6 +78,8 @@ const char *name(State state) {
         return "Fault";
     case State::Stopped:
         return "Stopped";
+    case State::WaitingForOperator:
+        return "WaitingForOperator";
     case State::WaitingForDevices:
         return "WaitingForDevices";
     }
@@ -67,6 +88,25 @@ const char *name(State state) {
 Controller::Controller(fs::path root, Json settings, bool plcMode, bool acknowledge)
     : acknowledge_(acknowledge), root_(std::move(root)), settings_(std::move(settings)),
       previewEnabled_(settings_.contains("manual_ops_ui")) {
+    if (settings_.contains("modbus")) {
+        const auto mode = settings_.at("modbus").value("handshake", std::string("bench"));
+        if (mode != "bench" && mode != "operator_approval_v1")
+            throw std::invalid_argument("Unknown Modbus handshake: " + mode);
+        operatorApproval_ = mode == "operator_approval_v1";
+    }
+    if (operatorApproval_) {
+        if (!plcMode || !previewEnabled_)
+            throw std::invalid_argument("Operator approval requires PLC mode and manual_ops_ui");
+        if (!(std::ifstream("/proc/sys/kernel/random/uuid") >> sessionId_))
+            throw std::runtime_error("Cannot allocate controller session ID");
+    }
+    daqOnlyCommissioning_ = settings_.value("daq_only_commissioning", false);
+    if (daqOnlyCommissioning_) {
+        if (!operatorApproval_)
+            throw std::invalid_argument("DAQ-only commissioning requires operator approval mode");
+        previewEnabled_ = false;
+        cameraStatus_ = {DeviceConnection::Skipped, {}};
+    }
     if (previewEnabled_) {
         double divisor = 1.0;
         double rate = settings_.value("synthetic_camera_fps", 0.0);
@@ -124,12 +164,23 @@ bool Controller::submit(Event event, std::optional<std::uint64_t> deviceGenerati
     if (event == Event::Start) {
         if (idleState() != State::Ready || (deviceGeneration && *deviceGeneration != deviceGeneration_))
             return false;
-        status_.state = State::Arming;
+        if (operatorApproval_) {
+            requestId_ = sessionId_ + "-" + std::to_string(++requestSequence_);
+            approvedDetails_ = nullptr;
+            status_.state = State::WaitingForOperator;
+        } else {
+            status_.state = State::Arming;
+        }
         status_.run.clear();
         telemetry_.reset();
         preview_.reset();
         ending_ = false;
     } else if (event == Event::End) {
+        if (status_.state == State::WaitingForOperator) {
+            requestId_.clear();
+            status_.state = State::Ready;
+            return true;
+        }
         if (ending_ || (status_.state != State::Arming && status_.state != State::Recording))
             return false;
         ending_ = true;
@@ -140,6 +191,22 @@ bool Controller::submit(Event event, std::optional<std::uint64_t> deviceGenerati
     changed_.notify_all();
     return true;
 }
+bool Controller::approve(const std::string &id, const Json &details) {
+    std::lock_guard lock(mutex_);
+    if (!operatorApproval_ || shutdown_ || ending_ || id.empty() || id != requestId_)
+        return false;
+    const auto state = operatorState();
+    if (state == State::Arming || state == State::Recording)
+        return approvedDetails_ == details;
+    if (state != State::WaitingForOperator)
+        return false;
+    approvedDetails_ = details;
+    submittedAt_ = nowMs();
+    status_.state = State::Arming;
+    changed_.notify_all();
+    return true;
+}
+
 Snapshot Controller::snapshot() const {
     std::lock_guard lock(mutex_);
     return status_;
@@ -147,15 +214,16 @@ Snapshot Controller::snapshot() const {
 PlcSnapshot Controller::plcSnapshot() const {
     std::lock_guard lock(mutex_);
     if (faulted_ || status_.state == State::Fault)
-        return {State::Fault, std::nullopt, deviceGeneration_};
-    return {idleState(), telemetry_, deviceGeneration_};
+        return {State::Fault, std::nullopt, deviceGeneration_, operatorApproval_};
+    return {operatorApproval_ ? operatorState() : idleState(), telemetry_, deviceGeneration_, operatorApproval_};
 }
 State Controller::idleState() const {
     const auto state = status_.state;
-    if (state == State::Ready || state == State::Initializing || state == State::WaitingForDevices) {
+    const bool needsFreshChecks = state == State::Ready || state == State::WaitingForOperator;
+    if (needsFreshChecks || state == State::Initializing || state == State::WaitingForDevices) {
         if (shutdown_)
             return State::Stopped;
-        if (state == State::Ready && std::chrono::steady_clock::now() >= idleChecksValidUntil_)
+        if (needsFreshChecks && std::chrono::steady_clock::now() >= idleChecksValidUntil_)
             return State::WaitingForDevices;
     }
     return state;
@@ -171,7 +239,8 @@ OperatorSnapshot Controller::operatorSnapshot() const {
     std::lock_guard lock(mutex_);
     const auto state = operatorState();
     const bool active = state == State::Arming || state == State::Recording || state == State::Finalizing;
-    return {state, active ? status_.run.filename().string() : std::string{}, cameraStatus_, daqStatus_};
+    return {state, active ? status_.run.filename().string() : std::string{}, cameraStatus_, daqStatus_,
+            operatorApproval_, (state == State::WaitingForOperator || active) ? requestId_ : ""};
 }
 std::shared_ptr<const PreviewFrame> Controller::previewFrame() const {
     std::lock_guard lock(mutex_);
@@ -242,8 +311,13 @@ void Controller::initializationFailed() {
     }
     setInhibit(true);
 }
-void Controller::serve(Camera &camera, const MakeDaq &makeDaq,
+void Controller::serve(Camera *camera, const MakeDaq &makeDaq,
                        const std::function<void()> &checkDaq) try {
+    using Clock = std::chrono::steady_clock;
+    if (!camera && (!daqOnlyCommissioning_ || !checkDaq))
+        throw std::invalid_argument("A camera is required except in DAQ-only commissioning with DAQ readiness checks");
+    if (camera && daqOnlyCommissioning_)
+        throw std::invalid_argument("DAQ-only commissioning cannot use a camera");
     if (!fs::is_directory(root_))
         throw std::runtime_error("Recording root must exist: " + root_.string());
     bool inhibited = storageLock_ != -1 && fs::exists(inhibitPath());
@@ -253,12 +327,14 @@ void Controller::serve(Camera &camera, const MakeDaq &makeDaq,
         std::cerr << "Melt inhibited. Restart with --ack-fault after operator recovery." << std::endl;
         return;
     }
-    auto checkDevice = [this](DeviceStatus &status, DeviceConnection connected, const auto &check) {
+    auto checkDevice = [this](DeviceStatus &status, DeviceConnection connected,
+                              const auto &check) -> std::optional<Clock::time_point> {
         try {
             check();
+            const auto checkedAt = Clock::now();
             std::lock_guard lock(mutex_);
             status = {connected, {}};
-            return true;
+            return checkedAt;
         } catch (const DeviceUnavailable &error) {
             std::lock_guard lock(mutex_);
             status = {DeviceConnection::Offline, error.what()};
@@ -266,7 +342,7 @@ void Controller::serve(Camera &camera, const MakeDaq &makeDaq,
                 ++deviceGeneration_;
                 status_.state = State::WaitingForDevices;
             }
-            return false;
+            return std::nullopt;
         } catch (const std::exception &error) {
             std::lock_guard lock(mutex_);
             status = {DeviceConnection::Fault, error.what()};
@@ -275,23 +351,30 @@ void Controller::serve(Camera &camera, const MakeDaq &makeDaq,
     };
     Json applied;
     bool cameraConnected = false;
+    const auto idleCheckValidity = checkDaq ? daqIdleCheckValidity : cameraIdleCheckValidity;
     std::unique_lock lock(mutex_);
     while (!shutdown_ || status_.state == State::Arming) {
-        const auto checksValidUntil = std::chrono::steady_clock::now() + idleCheckValidity;
+        const auto nextCheck = Clock::now() + idleCheckInterval;
         lock.unlock();
-        cameraConnected = checkDevice(cameraStatus_, DeviceConnection::Connected, [&] {
-            if (cameraConnected)
-                camera.checkIdle();
-            else
-                applied = camera.initialize();
-        });
-        const bool daqConnected = !checkDaq ||
-            checkDevice(daqStatus_, DeviceConnection::LastCheckPassed, checkDaq);
+        const auto daqCheckedAt = checkDaq
+            ? checkDevice(daqStatus_, DeviceConnection::LastCheckPassed, checkDaq)
+            : std::optional{Clock::time_point::max()};
+        std::optional<Clock::time_point> cameraCheckedAt = Clock::time_point::max();
+        if (camera) {
+            cameraCheckedAt = checkDevice(cameraStatus_, DeviceConnection::Connected, [&] {
+                if (cameraConnected)
+                    camera->checkIdle();
+                else
+                    applied = camera->initialize();
+            });
+            cameraConnected = cameraCheckedAt.has_value();
+        }
         lock.lock();
         if (shutdown_ && status_.state != State::Arming)
             break;
-        if (cameraConnected && daqConnected) {
-            if (std::chrono::steady_clock::now() >= checksValidUntil) {
+        if (cameraCheckedAt && daqCheckedAt) {
+            const auto checksValidUntil = std::min(*cameraCheckedAt, *daqCheckedAt) + idleCheckValidity;
+            if (Clock::now() >= checksValidUntil) {
                 // A stalled probe cannot authorize a run using an old result from the other device.
                 if (status_.state != State::WaitingForDevices) {
                     ++deviceGeneration_;
@@ -300,12 +383,18 @@ void Controller::serve(Camera &camera, const MakeDaq &makeDaq,
                 changed_.wait_for(lock, idleCheckInterval, [&] { return shutdown_; });
                 continue;
             }
-            // An explicitly acknowledged inhibit is cleared only after both devices are checked.
+            // An explicitly acknowledged inhibit is cleared only after all required devices are checked.
             if (inhibited) {
                 lock.unlock();
                 setInhibit(false);
                 lock.lock();
                 inhibited = false;
+            }
+            if (operatorApproval_ && (status_.state == State::WaitingForOperator || status_.state == State::Ready) &&
+                Clock::now() >= idleChecksValidUntil_) {
+                ++deviceGeneration_;
+                status_.state = State::Ready;
+                requestId_.clear();
             }
             idleChecksValidUntil_ = checksValidUntil;
             if (status_.state == State::Arming) {
@@ -318,13 +407,14 @@ void Controller::serve(Camera &camera, const MakeDaq &makeDaq,
             }
             if (status_.state == State::WaitingForDevices)
                 ++deviceGeneration_;
-            if (status_.state != State::Ready) {
+            if (status_.state != State::Ready && status_.state != State::WaitingForOperator) {
                 status_.state = State::Ready;
                 std::cout << (storageLock_ == -1 ? "Ready. Enter START or END." : "Ready for PLC commands.")
                           << std::endl;
             }
         }
-        changed_.wait_for(lock, idleCheckInterval, [&] { return shutdown_ || status_.state == State::Arming; });
+        // A slow but successful probe must not consume both its freshness window and a full idle wait.
+        changed_.wait_until(lock, nextCheck, [&] { return shutdown_ || status_.state == State::Arming; });
     }
     status_.state = State::Stopped;
 } catch (...) {
@@ -332,7 +422,7 @@ void Controller::serve(Camera &camera, const MakeDaq &makeDaq,
     throw;
 }
 
-void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &applied) {
+void Controller::cycle(Camera *camera, const MakeDaq &makeDaq, const Json &applied) {
     // A process interruption after arming must leave the next melt inhibited.
     setInhibit(true);
     auto dir = reserve(root_);
@@ -345,6 +435,10 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
                    {"camera", nullptr},
                    {"errors", Json::array()},
                    {"warnings", Json::array()}};
+    if (operatorApproval_) {
+        result["request_id"] = requestId_;
+        result["metadata_file"] = "melt.json";
+    }
     persist(dir, result);
     {
         std::lock_guard lock(mutex_);
@@ -368,13 +462,29 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
     Json counts = nullptr;
     std::future<void> worker;
     std::unique_ptr<Daq> daq;
-    const char *operation = "daq.create";
-    try {
+    const char *operation = "metadata.commit";
+    auto record = [&] {
+        if (operatorApproval_) {
+            auto metadata = approvedDetails_;
+            metadata["schema_version"] = 1;
+            metadata["run_id"] = result.at("run_id");
+            metadata["request_id"] = requestId_;
+            metadata["submitted_unix_ms"] = submittedAt_;
+            if (daqOnlyCommissioning_)
+                metadata["daq_only_commissioning"] = true;
+            persist(dir, metadata, "melt.json");
+            std::lock_guard lock(mutex_);
+            if (ending_)
+                return;
+        }
+        operation = "daq.create";
         daq = makeDaq(dir / "vi.bin");
-        operation = "camera.arm";
-        // Starting the DAQ also starts PFP1, so arm the camera before launching the DAQ worker.
-        camera.arm(dir);
-        armed = true;
+        if (camera) {
+            operation = "camera.arm";
+            // Starting the DAQ also starts PFP1, so arm the camera before launching the DAQ worker.
+            camera->arm(dir);
+            armed = true;
+        }
         operation = "daq.worker";
         worker = std::async(std::launch::async, [&] {
             std::unique_lock lock(mutex_);
@@ -420,16 +530,21 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
             // stop() drains the final scans. This count is the camera's finalization reference.
             counts = daq->counts();
         });
+        if (!camera)
+            return; // The worker is joined below without a camera capture loop.
         operation = "camera.capture";
         // The camera keeps draining frames while the DAQ worker stops and flushes the file.
         while (worker.wait_for(0ms) != std::future_status::ready) {
             try {
-                camera.capture();
+                camera->capture();
             } catch (...) {
                 armed = false;
                 throw;
             } // captureOne closes its recording on error.
         }
+    };
+    try {
+        record();
     } catch (const std::exception &e) {
         fail(operation, e.what());
     }
@@ -446,7 +561,7 @@ void Controller::cycle(Camera &camera, const MakeDaq &makeDaq, const Json &appli
     }
     if (armed) {
         try {
-            auto stats = camera.finish(counts.is_null() ? 0 : counts.at("scans").get<std::uint64_t>());
+            auto stats = camera->finish(counts.is_null() ? 0 : counts.at("scans").get<std::uint64_t>());
             stats["unpaired_trailing_frames"] = 0;
             if (!stats.at("matches_daq").get<bool>()) {
                 constexpr std::uint64_t maxUnpairedTrailingFrames = 2;

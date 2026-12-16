@@ -110,7 +110,9 @@ void serveAcquisition(Controller &controller, const Json &settings) {
     const int previewFps = settings.value("synthetic_camera_fps", 100);
     if (previewFps < 1 || previewFps > 240)
         throw std::invalid_argument("synthetic_camera_fps must be between 1 and 240");
-    BenchCamera camera(controller, settings.contains("manual_ops_ui"), previewFps);
-    controller.serve(camera, [](const fs::path &) { return std::make_unique<BenchDaq>(); }, [] {});
+    std::unique_ptr<BenchCamera> camera;
+    if (!settings.value("daq_only_commissioning", false))
+        camera = std::make_unique<BenchCamera>(controller, settings.contains("manual_ops_ui"), previewFps);
+    controller.serve(camera.get(), [](const fs::path &) { return std::make_unique<BenchDaq>(); }, [] {});
 }
 } // namespace acquisition

@@ -6,7 +6,7 @@ namespace acquisition {
 /** @brief Serve the local operator app and its read-only acquisition endpoints. */
 class ManualOpsServer {
 public:
-    ManualOpsServer(const Controller &controller, const Json &settings, const fs::path &configFile);
+    ManualOpsServer(Controller &controller, const Json &settings, const fs::path &configFile);
     ~ManualOpsServer();
 
 private:

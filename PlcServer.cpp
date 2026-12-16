@@ -45,6 +45,8 @@ std::uint16_t stateCode(State state) {
         return 5;
     case State::Stopped:
         return 6;
+    case State::WaitingForOperator:
+        return 8;
     case State::WaitingForDevices:
         return 7;
     }
@@ -104,7 +106,8 @@ std::array<std::uint16_t, inputCount> plcRegisters(const PlcSnapshot &snapshot, 
         }
     }
     words[8] = stateCode(snapshot.state);
-    words[9] = snapshot.state == State::Ready && commandIsLow;
+    words[9] = snapshot.operatorApproval ? snapshot.state == State::Recording
+                                         : snapshot.state == State::Ready && commandIsLow;
     return words;
 }
 

@@ -4,12 +4,43 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <iostream>
 #include <limits>
+#include <libxml/parser.h>
+#include <libxml/xpath.h>
 
 namespace acquisition {
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
+void verifyDaqProfile(const fs::path &path, const IdaqConfig &config) {
+    std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+        xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
+    if (!doc) throw std::runtime_error("Cannot parse DAQ profile: " + path.string());
+    std::unique_ptr<xmlXPathContext, decltype(&xmlXPathFreeContext)> context(
+        xmlXPathNewContext(doc.get()), xmlXPathFreeContext);
+    if (!context) throw std::runtime_error("Cannot inspect DAQ profile");
+    auto check = [&](int id, double expected, const char *name) {
+        std::string query = "/DAQNavi/DaqAi[@ModuleIndex='" + std::to_string(config.moduleIndex) +
+                            "']/Property[@ID='" + std::to_string(id) + "']/Value";
+        std::unique_ptr<xmlXPathObject, decltype(&xmlXPathFreeObject)> value(
+            xmlXPathEvalExpression(BAD_CAST query.c_str(), context.get()), xmlXPathFreeObject);
+        if (!value || !value->nodesetval || value->nodesetval->nodeNr != 1 ||
+            xmlXPathCastToNumber(value.get()) != expected)
+            throw std::runtime_error("DAQ profile mismatch for " + std::string(name) +
+                                     " in " + path.string());
+    };
+    check(63, config.startChannel, "first channel");
+    check(64, config.channelCount, "channel count");
+    check(61, 1, "internal clock");
+    check(62, config.clockRate, "clock rate");
+    check(68, 0, "Trigger source None");
+    check(73, 0, "Trigger1 source None");
+    check(390, config.sectionLength, "section length");
+    check(391, 0, "continuous section count");
+    check(349, 1, "cycle count");
+}
 
 template <class T> T integer(const Json &obj, const char *field, T minimum) {
     const auto &v = obj.at(field);
@@ -35,7 +66,7 @@ IdaqConfig daqConfig(const Json &d) {
     c.clockRate = positive(d, "sample_rate_hz");
     // Case 2 starts and stops the DAQ in software and clocks the camera from PFP1.
     c.acquisitionMode = AcquisitionMode::Manual;
-    c.exportSampleClockOnPfp1 = true;
+    c.exportSampleClockOnPfp1 = d.at("pfp1_clock").get<bool>();
     c.streaming.enabled = false;
     return c;
 }
@@ -220,13 +251,16 @@ Json loadSettings(const fs::path &file) {
     auto &d = config.at("daq");
     resolve(d.at("profile"));
     d["mode"] = "Manual";
-    d["pfp1_clock"] = true;
+    const bool daqOnly = config.value("daq_only_commissioning", false);
+    d["pfp1_clock"] = !daqOnly;
     d["zmq_enabled"] = false;
-    auto &camera = config.at("camera");
-    if (!camera.contains("illumination"))
-        camera["illumination"] = false;
-    if (!camera.at("illumination").is_boolean())
-        throw std::invalid_argument("camera.illumination must be true or false");
+    if (!daqOnly) {
+        auto &camera = config.at("camera");
+        if (!camera.contains("illumination"))
+            camera["illumination"] = false;
+        if (!camera.at("illumination").is_boolean())
+            throw std::invalid_argument("camera.illumination must be true or false");
+    }
     return config;
 }
 void serveAcquisition(Controller &controller, const Json &settings) try {
@@ -243,13 +277,21 @@ void serveAcquisition(Controller &controller, const Json &settings) try {
         // Use complete scan counts for each 100 ms window so averaging spans driver callbacks.
         config.averageWindowScans = static_cast<std::size_t>(scans);
     }
-    Cavitar camera(settings.at("camera"), config.clockRate, controller, settings.contains("manual_ops_ui"));
-    controller.serve(camera, [&](const fs::path &output) {
+    std::unique_ptr<Cavitar> camera;
+    if (settings.value("daq_only_commissioning", false)) {
+        std::cout << "DAQ-only commissioning. Camera skipped." << std::endl;
+    } else {
+        camera = std::make_unique<Cavitar>(settings.at("camera"), config.clockRate, controller,
+                                           settings.contains("manual_ops_ui"));
+    }
+    controller.serve(camera.get(), [&](const fs::path &output) {
+        verifyDaqProfile(profile, config);
         auto run = config;
         run.outputPath = output;
         return std::make_unique<VI>(std::move(run));
     }, [&] {
         // Use a fresh login; initializeIdle on an already configured SDK handle can return cached success.
+        verifyDaqProfile(profile, config);
         IdaqInterface daq(config);
         if (daq.initializeIdle())
             return;

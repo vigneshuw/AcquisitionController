@@ -298,6 +298,40 @@ void exercisePreview(const fs::path &root) {
     c.submit(Event::Shutdown);
     worker.get();
 }
+void exerciseSlowDaqCheck(const fs::path &root) {
+    Controller c(root, {{"manual_ops_ui", Json::object()},
+                        {"modbus", {{"handshake", "operator_approval_v1"}}},
+                        {"daq_only_commissioning", true}}, true);
+    std::atomic_int checks{0};
+    auto worker = std::async(std::launch::async, [&] {
+        c.serve(nullptr, [](const fs::path &) -> std::unique_ptr<Daq> {
+            throw std::logic_error("Pending request started acquisition");
+        }, [&] {
+            std::this_thread::sleep_for(checks == 1 ? 5100ms : 100ms);
+            ++checks;
+        });
+    });
+    try {
+        await([&] { return c.plcSnapshot().state == State::Ready; });
+        const auto generation = c.plcSnapshot().deviceGeneration;
+        require(c.submit(Event::Start, generation), "START rejected on ready DAQ");
+        const auto request = c.operatorSnapshot().requestId;
+        const auto deadline = std::chrono::steady_clock::now() + 7500ms;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto plc = c.plcSnapshot();
+            require(plc.state == State::WaitingForOperator && plc.deviceGeneration == generation &&
+                        c.operatorSnapshot().requestId == request,
+                    "Slow successful idle probe invalidated a pending request");
+            std::this_thread::sleep_for(10ms);
+        }
+        require(checks >= 2, "Slow idle probe did not repeat");
+    } catch (...) {
+        c.submit(Event::Shutdown);
+        throw;
+    }
+    c.submit(Event::Shutdown);
+    worker.get();
+}
 } // namespace
 int main() {
     char path[] = "/tmp/case2-tests-XXXXXX";
@@ -313,6 +347,7 @@ int main() {
               Scenario::Shutdown})
             exercise(scenario, path);
         exercisePreview(path);
+        exerciseSlowDaqCheck(path);
         fs::remove_all(path);
         return 0;
     } catch (const std::exception &e) {

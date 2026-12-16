@@ -7,7 +7,7 @@
     "profile": "../IDAQ974-VIControl/profile/VI_daq_profile.xml",
     "start_channel": 0,
     "channels": 8,
-    "section_length": 1000,
+    "section_length": 2048,
     "sample_rate_hz": 10000
   },
   "camera": {

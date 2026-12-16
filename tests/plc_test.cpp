@@ -218,7 +218,10 @@ void idleReconnect(const fs::path &root, const PlcSettings &settings) {
     controls.cameraOnline = false;
     controls.daqOnline = false;
     std::atomic_bool pauseDaqCheck{false}, daqCheckPaused{false};
-    Controller controller(root, Json::object(), true);
+    Controller controller(root, {{"manual_ops_ui", Json::object()},
+                                 {"modbus", {{"handshake", "operator_approval_v1"}}}}, true);
+    const Json details = {{"composition", "Nb100"}, {"total_mass_g", 10}, {"melt_count", 1},
+                          {"operator_name", "Reconnect test"}};
     PlcServer server(controller, settings);
     std::jthread network([&](std::stop_token stop) { server.serve(stop); });
     auto worker = std::async(std::launch::async, [&] {
@@ -251,7 +254,7 @@ void idleReconnect(const fs::path &root, const PlcSettings &settings) {
             await([&] { return client.read()[8] == 1; });
             require(client.read()[9] == 0 && client.write(1) == -1,
                     "Recovered controller reused the pre-outage handshake");
-            require(client.write(0) == 1 && client.read()[9] == 1, "Recovered zero handshake failed");
+            require(client.write(0) == 1 && client.read()[9] == 0, "Recovered zero handshake failed");
             require(controls.starts == 0, "Reconnect started acquisition on its own");
         };
         waitForDevices(DeviceConnection::Offline, DeviceConnection::Offline);
@@ -272,6 +275,8 @@ void idleReconnect(const fs::path &root, const PlcSettings &settings) {
         await([&] { return daqCheckPaused.load(); });
         controls.daqOnline = false;
         require(client.write(1) == 1, "Racing START could not be exercised");
+        const auto staleRequest = controller.operatorSnapshot().requestId;
+        require(!staleRequest.empty() && client.read()[8] == 8, "Missing operator request");
         pauseDaqCheck = false;
         waitForDevices(DeviceConnection::Connected, DeviceConnection::Offline);
         require(controller.snapshot().run.empty(), "A failed equipment check reserved a run directory");
@@ -280,7 +285,11 @@ void idleReconnect(const fs::path &root, const PlcSettings &settings) {
         require(controls.cameraOpens == 2, "Idle DAQ loss closed the camera session");
 
         require(client.write(1) == 1, "Fresh START rejected after reconnect");
+        require(!controller.approve(staleRequest, details), "Recovered controller reused stale approval");
+        require(controller.approve(controller.operatorSnapshot().requestId, details),
+                "Operator submission after reconnect rejected");
         await([&] { return client.read()[8] == 3; });
+        require(client.read()[9] == 1, "Approved recording missing clearance");
         controls.cameraOnline = false;
         await([&] { return worker.wait_for(0ms) == std::future_status::ready; });
         controls.cameraOnline = true;

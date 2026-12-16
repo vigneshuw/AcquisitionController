@@ -96,7 +96,7 @@ using MakeDaq = std::function<std::unique_ptr<Daq>(const fs::path &)>;
 /** @brief Commands submitted by the PLC or the local console. */
 enum class Event { Start, End, Shutdown };
 /** @brief Lifecycle states of the paired acquisition. */
-enum class State { Initializing, Ready, Arming, Recording, Finalizing, Fault, Stopped, WaitingForDevices };
+enum class State { Initializing, Ready, Arming, Recording, Finalizing, Fault, Stopped, WaitingForDevices, WaitingForOperator };
 /** @brief Local status, including the latest finalized run manifest. */
 struct Snapshot {
     State state = State::Initializing;
@@ -108,9 +108,10 @@ struct PlcSnapshot {
     State state;
     std::optional<Telemetry> telemetry;
     std::uint64_t deviceGeneration = 0; ///< Changes when an idle device outage invalidates a PLC handshake.
+    bool operatorApproval = false;
 };
 
-enum class DeviceConnection { NotChecked, Connected, LastCheckPassed, Acquiring, Offline, Fault };
+enum class DeviceConnection { NotChecked, Connected, LastCheckPassed, Acquiring, Offline, Fault, Skipped };
 
 struct DeviceStatus {
     DeviceConnection connection = DeviceConnection::NotChecked;
@@ -123,6 +124,8 @@ struct OperatorSnapshot {
     std::string runId;
     DeviceStatus camera;
     DeviceStatus daq;
+    bool operatorApproval;
+    std::string requestId;
 };
 
 /** @brief An immutable 8-bit grayscale image for the operator display. */
@@ -178,6 +181,7 @@ class Controller {
      */
     PlcSnapshot plcSnapshot() const;
 
+    bool approve(const std::string &requestId, const Json &details);
     OperatorSnapshot operatorSnapshot() const;
     std::shared_ptr<const PreviewFrame> previewFrame() const;
 
@@ -197,20 +201,23 @@ class Controller {
      * Blocks until shutdown or a cycle fault. Other threads may submit events
      * and read status while the acquisition loop is running.
      *
-     * @param camera Camera adapter owned by the calling thread.
+     * @param camera Camera adapter owned by the calling thread. Null in DAQ-only commissioning.
      * @param makeDaq Factory for the fresh DAQ instance used by each run.
      * @param checkDaq Optional recurring idle hardware check. Throw DeviceUnavailable for a lost link.
      */
-    void serve(Camera &camera, const MakeDaq &makeDaq, const std::function<void()> &checkDaq = {});
+    void serve(Camera *camera, const MakeDaq &makeDaq, const std::function<void()> &checkDaq = {});
+    void serve(Camera &camera, const MakeDaq &makeDaq, const std::function<void()> &checkDaq = {}) {
+        serve(&camera, makeDaq, checkDaq);
+    }
 
   private:
     /**
      * @brief Run a single accepted cycle and persist its final result.
-     * @param camera Initialized camera on its owning thread.
+     * @param camera Initialized camera on its owning thread, or null for a DAQ-only run.
      * @param makeDaq Factory for a DAQ bound to the new run's output file.
      * @param applied Settings read back from the camera at startup.
      */
-    void cycle(Camera &camera, const MakeDaq &makeDaq, const Json &applied);
+    void cycle(Camera *camera, const MakeDaq &makeDaq, const Json &applied);
 
     /**
      * @brief Update the durable melt-inhibit marker when PLC mode is enabled.
@@ -229,6 +236,13 @@ class Controller {
     fs::path root_;
     Json settings_;
     bool previewEnabled_;
+    bool operatorApproval_ = false;
+    bool daqOnlyCommissioning_ = false;
+    std::string sessionId_;
+    std::uint64_t requestSequence_ = 0;
+    std::string requestId_;
+    Json approvedDetails_ = nullptr;
+    std::int64_t submittedAt_ = 0;
     std::chrono::duration<double> previewMaxAge_{0.75};
     mutable std::mutex mutex_;
     std::condition_variable changed_;
