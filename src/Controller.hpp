@@ -1,3 +1,6 @@
+/** @file Controller.hpp
+ *  @brief Acquisition lifecycle, device interfaces, and controller snapshots.
+ */
 #pragma once
 #include <array>
 #include <chrono>
@@ -70,7 +73,7 @@ struct Telemetry {
  */
 struct Daq {
     virtual ~Daq() = default;
-    /** @brief Begin logging scans and start the PFP1 clock that triggers the camera. */
+    /** @brief Begin logging scans and output the PFP1 camera clock when configured. */
     virtual void start() = 0;
 
     /** @brief Check the running DAQ and throw if it has reported a failure. */
@@ -111,8 +114,10 @@ struct PlcSnapshot {
     bool operatorApproval = false;
 };
 
+/** @brief Device readiness or acquisition result reported to the operator. */
 enum class DeviceConnection { NotChecked, Connected, LastCheckPassed, Acquiring, Offline, Fault, Skipped };
 
+/** @brief Latest device result and an optional diagnostic message. */
 struct DeviceStatus {
     DeviceConnection connection = DeviceConnection::NotChecked;
     std::string error;
@@ -181,13 +186,26 @@ class Controller {
      */
     PlcSnapshot plcSnapshot() const;
 
+    /**
+     * @brief Accept validated melt details for the active PLC request.
+     * @param requestId Identifier returned by operatorSnapshot().
+     * @param details Validated fields to persist in the run's melt.json.
+     * @return True for a new approval or an identical retry while arming or recording.
+     */
     bool approve(const std::string &requestId, const Json &details);
+
+    /** @return A consistent view of state, the active request or run, and both device results. */
     OperatorSnapshot operatorSnapshot() const;
+
+    /** @return The latest fresh frame during recording, or an empty pointer. */
     std::shared_ptr<const PreviewFrame> previewFrame() const;
 
     /**
      * @brief Sample complete camera frames for the UI without waiting for HTTP readers.
-     * Pixels are tightly packed Mono8 or unpacked little-endian Mono12.
+     * @param pixels Tightly packed Mono8 or unpacked little-endian Mono12 data.
+     * @param width Source image width in pixels.
+     * @param height Source image height in pixels.
+     * @param mono12 True for Mono12 input.
      */
     void offerPreview(std::span<const std::uint8_t> pixels, std::size_t width,
                       std::size_t height, bool mono12 = false) noexcept;
@@ -206,6 +224,13 @@ class Controller {
      * @param checkDaq Optional recurring idle hardware check. Throw DeviceUnavailable for a lost link.
      */
     void serve(Camera *camera, const MakeDaq &makeDaq, const std::function<void()> &checkDaq = {});
+
+    /**
+     * @brief Run the acquisition loop with a required camera.
+     * @param camera Camera adapter owned by the calling thread.
+     * @param makeDaq Factory for the fresh DAQ instance used by each run.
+     * @param checkDaq Optional recurring idle hardware check.
+     */
     void serve(Camera &camera, const MakeDaq &makeDaq, const std::function<void()> &checkDaq = {}) {
         serve(&camera, makeDaq, checkDaq);
     }

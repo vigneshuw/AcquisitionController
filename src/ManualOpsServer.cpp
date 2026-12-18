@@ -1,3 +1,6 @@
+/** @file ManualOpsServer.cpp
+ *  @brief Operator UI assets and HTTP handlers for status, preview, and melt approval.
+ */
 #include "ManualOpsServer.hpp"
 #include "MeltDetails.hpp"
 #include <array>

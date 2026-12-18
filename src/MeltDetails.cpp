@@ -1,3 +1,6 @@
+/** @file MeltDetails.cpp
+ *  @brief Operator form validation and atomic-percent composition parsing.
+ */
 #include "MeltDetails.hpp"
 #include <algorithm>
 #include <charconv>

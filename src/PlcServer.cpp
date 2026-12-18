@@ -1,3 +1,6 @@
+/** @file PlcServer.cpp
+ *  @brief Modbus TCP request handling, PLC handshake, and measurement encoding.
+ */
 #include "PlcServer.hpp"
 #include <algorithm>
 #include <arpa/inet.h>

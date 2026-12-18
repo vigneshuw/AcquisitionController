@@ -1,3 +1,6 @@
+/** @file main.cpp
+ *  @brief Common executable entry point for the hardware controller and simulated bench.
+ */
 #include "Devices.hpp"
 #include "PlcServer.hpp"
 #ifdef ACQUISITION_MANUAL_OPS_UI
@@ -85,6 +88,12 @@ void console(Controller &controller, std::future<void> &worker, std::future<void
     }
 }
 } // namespace
+/**
+ * @brief Start the configured acquisition worker and optional PLC and UI servers.
+ * @param argc Number of command-line arguments.
+ * @param argv Arguments containing --config FILE and optional --ack-fault.
+ * @return 0 for normal shutdown or help, 1 for a fault, or 2 for incorrect command-line syntax.
+ */
 int main(int argc, char **argv) {
     const bool acknowledge = argc == 4 && std::string_view(argv[3]) == "--ack-fault";
     if ((argc != 3 && !acknowledge) || std::string_view(argv[1]) != "--config") {

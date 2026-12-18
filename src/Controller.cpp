@@ -1,3 +1,6 @@
+/** @file Controller.cpp
+ *  @brief Acquisition state transitions, worker coordination, and recording persistence.
+ */
 #include "Controller.hpp"
 #include <algorithm>
 #include <chrono>
@@ -46,6 +49,7 @@ void syncPath(const fs::path &path) {
         throw std::system_error(error, std::generic_category(), path.string());
 }
 
+/** @brief Replace a run JSON file atomically and sync operator metadata before arming. */
 void persist(const fs::path &dir, const Json &result, std::string filename = "run.json") {
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);

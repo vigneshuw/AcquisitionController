@@ -1,3 +1,6 @@
+/** @file PlcServer.hpp
+ *  @brief Modbus TCP server interface and PLC register encoding.
+ */
 #pragma once
 #include "Controller.hpp"
 #include <stop_token>

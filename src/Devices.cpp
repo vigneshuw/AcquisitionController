@@ -1,3 +1,6 @@
+/** @file Devices.cpp
+ *  @brief Production adapters for the C350 camera and Advantech iDAQ.
+ */
 #include "Devices.hpp"
 #include "DaqClockRecording.hpp"
 #include "idaq_interface.h"
@@ -14,6 +17,12 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
+/**
+ * @brief Check that the Navigator profile matches the selected software-start configuration.
+ * @param path Navigator XML file.
+ * @param config Expected conversion, trigger, and recording settings.
+ * @throws std::runtime_error If the profile cannot be inspected or a setting differs.
+ */
 void verifyDaqProfile(const fs::path &path, const IdaqConfig &config) {
     std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
         xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);

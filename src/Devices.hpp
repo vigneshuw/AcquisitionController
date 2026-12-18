@@ -1,3 +1,6 @@
+/** @file Devices.hpp
+ *  @brief Device adapter entry points implemented by the hardware and bench executables.
+ */
 #pragma once
 #include "Controller.hpp"
 namespace acquisition {

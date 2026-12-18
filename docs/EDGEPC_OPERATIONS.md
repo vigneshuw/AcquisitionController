@@ -62,3 +62,16 @@ For the full operator profile, check `state = Ready`, camera `connected`, DAQ `l
 4. Confirm Ready/0 and complete the fresh zero handshake on the PLC. Use the PLC's **Recover DAQ** action when a PLC-side fault remains latched. [PLC fault recovery](ImplementationSpec/MODBUS.md)
 
 Automatic boot startup and the operator desktop shortcut remain planned. The procedure above uses a manually launched controller.
+
+## Installed runtime
+
+The deployment layout under `/opt/smartmelting` keeps executables in `bin/`, JSON profiles in `config/`, the DAQNavi XML and calibration in `share/daq/`, and the browser assets in `share/ui/`. The bundled Modbus and HTTP shared libraries live in `lib/`. The controller includes the compiled camera and iDAQ code. The standalone camera and iDAQ programs are diagnostic tools. The Baumer and DAQNavi SDKs and services are installed separately on the host.
+
+Once the runtime is installed, the standard laser-off operator launch is:
+
+```sh
+/opt/smartmelting/bin/AcquisitionController \
+  --config /opt/smartmelting/config/case2.operator.json
+```
+
+The profiles resolve their assets within the installed runtime. Hardware recordings go to the mounted `/data` filesystem. When adding systemd startup, run the controller as `aam-edge`, require the `/data` mount, and order startup after networking and DAQNavi King Service. Use the standard operator profile for the service. Reserve `--ack-fault` for explicit operator recovery.
