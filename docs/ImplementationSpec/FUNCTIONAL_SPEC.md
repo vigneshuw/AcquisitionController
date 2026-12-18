@@ -36,6 +36,8 @@ A surplus of one or two saved camera frames is reported as `camera.unpaired_trai
 
 ## Hardware acceptance record
 
+The paired arc-off PLC HMI sequence completed with the real camera and DAQ, including subsequent laser-enabled runs. See the retained run summary and test status. [Case 2 commissioning checklist](../CASE2_COMMISSIONING.md)
+
 **Pending check for idle reconnect.** With the physical melt output disabled, power-cycle the camera and DAQ independently while idle. Confirm that the UI shows the affected device, status is 7 with clearance low, and restoring both devices requires the fresh zero handshake. Repeat with both devices off at controller launch. During a bench recording, disconnect each device separately and check that the run is incomplete and the fault inhibit survives restoration and restart.
 
 **Deferred check — PFP1 clock timing at DAQ start and stop.** The wired test saved 1,502 consecutive camera frames for 150,177 V/I scans at a divisor of 100. Diagnostic runs estimated 47–89 more clock edges at the camera than complete V/I scans. During commissioning we treat a surplus of up to two frames as trailing. Its position is unverified.

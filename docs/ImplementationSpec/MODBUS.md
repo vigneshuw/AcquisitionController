@@ -16,7 +16,7 @@ Each window contains 100 ms of complete DAQ scans, or 1,000 scans at 10 kHz. The
 
 ## Operator approval sequence
 
-Select `modbus.handshake = "operator_approval_v1"` with the UI enabled. The supplied `case2.operator.json` uses the hardware bench addresses, recording SSD and laser-off setting. An omitted handshake selects the original bench protocol.
+Select `modbus.handshake = "operator_approval_v1"` with the UI enabled. The laser-off operator profile uses the hardware bench addresses and recording SSD. An omitted handshake selects the original bench protocol. [Case 2 configuration guide](../../configs/case2/README.md)
 
 1. At Ready, write FC06 offset 0 = 0 and confirm FC04 input offsets 8 and 9 read `1 / 0` together.
 2. **Request Melt** writes 1. The EdgePC holds `8 / 0` while polling device health. An explicit zero cancels the pending request. Duplicate ones retain its identity.
@@ -24,7 +24,7 @@ Select `modbus.handshake = "operator_approval_v1"` with the UI enabled. The supp
 4. For an arc-off test, observe clearance with the physical arc output isolated and **Start Melting** off. Turn **Request Melt** off. FC06 zero immediately withdraws clearance. Expect `4 / 0` during finalization and `1 / 0` after fresh device checks. A short intermediate state can fall between PLC polls.
 5. A pending request expires on device loss or controller restart. After recovery, write zero when Ready before making a new request. A recording fault latches state 5. A failed or stale PLC read blocks physical start.
 
-For a DAQ-only dry run with arc power isolated, launch `case2.operator-daq-only.json`. The same handshake delivers real V/I samples and clearance after DAQ start. The camera is skipped, and the controller leaves the PFP1 camera clock off. The UI labels the mode, and the recording manifest and `melt.json` identify the test. Restart with `case2.operator.json` to require the camera for the next run.
+For an arc-isolated DAQ-only dry run, use `configs/case2/case2.operator-daq-only.json`. The same handshake delivers real V/I samples and clearance after DAQ start. The camera is skipped, and the controller skips programmable-pin configuration. The UI labels the mode, and the recording manifest and `melt.json` identify the test. Use `configs/case2/case2.operator.json` for the next run that requires both devices.
 
 ## Bench PLC sequence
 
@@ -39,7 +39,7 @@ A fault stays readable on Modbus after the acquisition worker finishes cleanup. 
 
 ## Commission the gateway
 
-1. Copy `case2.plc.example.json` alongside it. Set the recording root to a writable SSD directory and `modbus.bind_address` to the EdgePC Ethernet IP facing the MGate. The example binds to loopback for local testing. It uses TCP port 1502 and Unit ID 1. Keep the calibration path pointing to the appropriate electrode file if you move the configuration.
+1. Copy `configs/case2/case2.plc.example.json` alongside the original. Set the recording root to a writable SSD directory and `modbus.bind_address` to the EdgePC Ethernet IP facing the MGate. The example binds to loopback for local testing. It uses TCP port 1502 and Unit ID 1. Keep the calibration path pointing to the appropriate electrode file if you move the configuration.
 2. In the MGate web console select Transparent mode with **Serial Port 1** on the clients side and **TCP/IP** on the servers side. Set Serial Port 1 to RS-232 and Modbus RTU. Match the PLC's baud rate, parity, stop bits, and flow control. In Modbus ID routing, route the PLC's RTU station to the EdgePC's configured TCP IP and port, using Unit ID 1 on the TCP leg with the sample configuration. [Moxa configuration guide](https://www.moxa.com/getmedia/911aeb9a-60eb-437e-8b64-5693e9396a86/moxa-mgate-mb3170-g2-mb3270-g2-mb3470-g2-series-manual-v1.1.pdf#page=75)
 3. Run AcquisitionController with that configuration. Use the PLC to read the two status words, then complete the zero handshake. Confirm that the selected RS-232 settings support the ten-register read at a 100 ms polling interval using the MGate Traffic Monitor and PLC diagnostics.
 4. On the bench, run two cycles and compare stable input values in the PLC to calibrated means computed from the corresponding `vi.bin` scans. Verify START, STOP, Ready/ClearToMelt, reconnect during Recording, and fault visibility and inhibit. Verify operator recovery reinitializes both devices before the next cycle.
@@ -48,12 +48,12 @@ A fault stays readable on Modbus after the acquisition worker finishes cleanup. 
 
 Build and run the **AcquisitionPlcBench** target. This target uses the same Modbus server and acquisition state machine as the production controller. It links synthetic devices and writes a `run.json` for each accepted cycle in a fresh temporary directory printed at startup.
 
-1. Copy `case2.plc.bench.json` alongside the original. Set `modbus.bind_address` to the EdgePC Ethernet IP the MGate routes to. Keep the TCP port and Unit ID aligned with the active MGate route. The example uses loopback, port 1502, and Unit ID 1.
+1. Copy `configs/case2/case2.plc.bench.json` alongside the original. The supplied settings use the EdgePC Ethernet address 192.168.127.10, TCP port 1502, and Unit ID 1. Match those settings to the active MGate route, or use loopback and a spare port for a local client.
 2. Build and launch from the Firmware directory. In CLion select **AcquisitionPlcBench** and pass the same `--config` argument.
 
    ```sh
    cmake --build AcquisitionController/cmake-build-debug --target AcquisitionPlcBench
-   ./AcquisitionController/cmake-build-debug/AcquisitionPlcBench --config AcquisitionController/case2.plc.bench.json
+   ./AcquisitionController/cmake-build-debug/AcquisitionPlcBench --config AcquisitionController/configs/case2/case2.plc.bench.json
    ```
 
 3. With the PLC's physical melt output disabled for the bench test, have it write FC06 value 0 to holding offset 0. Read FC04 offset 0, count 10. Expect status 1, ClearToMelt 1, and eight unavailable values.

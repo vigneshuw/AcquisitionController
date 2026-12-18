@@ -1,8 +1,8 @@
 # SmartMelting commissioning issues and fixes
 
-Updated 16 December 2026. This record covers the B&R PLC, Moxa MGate, EdgePC acquisition controller and operator UI, Advantech iDAQ, and Cavitar C350.
+Updated 18 December 2026. This record covers the B&R PLC, Moxa MGate, EdgePC acquisition controller and operator UI, Advantech iDAQ, and Cavitar C350.
 
-**Latest result.** The 16 December PLC HMI retest completed after an acknowledged controller restart. It saved 185,039 DAQ scans (18.50 seconds) and 1,851 camera frames against 1,850 expected. The sole warning was one unpaired trailing frame. The run reported zero errors, DAQ overruns, cache overflows, incomplete camera frames, and frame-ID discontinuities. The earlier powered-on zero-frame fault remains unexplained. [Passing PLC run manifest](/home/aam-edge/recording/run-1797457152030-0/run.json)
+**Latest result.** The 16 December PLC HMI retest completed after an acknowledged controller restart. The subsequent three laser-enabled tests also completed. Each logged one unpaired trailing frame as a warning, with zero DAQ overruns, cache overflows, incomplete camera frames, and frame ID gaps. The earlier powered-on zero-frame fault remains unexplained. [Run counts and acceptance evidence](CASE2_COMMISSIONING.md#recorded-evidence)
 
 ## DAQ and camera acquisition
 
@@ -17,7 +17,7 @@ Updated 16 December 2026. This record covers the B&R PLC, Moxa MGate, EdgePC acq
 | Zero camera frames with the C350 powered on 16 December | Run `1797456734702-0` accepted camera arming, logged 336,740 DAQ scans, and received zero camera frames. A free-running camera probe then delivered two complete test frames. A separate DAQ-clock probe confirmed the conversion-clock junction routed to PFP1 as an output during acquisition and received 201 complete camera frames in about two seconds. | **Retest passed.** The production binary and camera/DAQ settings first completed an isolated console run with 125 of 125 frames and no errors or warnings. The PLC HMI retest then passed after an acknowledged controller restart. The cause remains open. If zero frames recur, measure the PFP1 and Line0 clock during the failed run before changing settings. |
 | Recording and clearance can precede the first saved scan | The controller publishes Recording after the SDK accepts Start. A failed acquisition can therefore briefly satisfy Recording/clearance before the no-progress check fires. | **Open.** Requiring measured scan progress before granting clearance has been proposed. Current commissioning evidence for successful acquisition is a nonzero saved scan count. |
 
-**Verified operator profile.** Channels 0–7, internal clock at 10,000 Hz, Trigger and Trigger1 both None, section length 2,048 samples per channel, section count 0 (continuous), one cycle. The controller checks the XML before idle DAQ setup and before each run, then checks the applied settings after Prepare. Full camera mode preserves PFP0 and configures only PFP1 as AI clock output. DAQ-only mode skips pin configuration. [Navigator XML](../../IDAQ974-VIControl/profile/VI_daq_profile.xml) · [Operator configuration](../case2.operator.json)
+**Verified operator profile.** Channels 0–7, internal clock at 10,000 Hz, Trigger and Trigger1 both None, section length 2,048 samples per channel, section count 0 (continuous), one cycle. The controller checks the XML before idle DAQ setup and before each run, then checks the applied settings after Prepare. Full camera mode preserves PFP0 and configures only PFP1 as AI clock output. DAQ-only mode skips pin configuration. [Navigator XML](../../IDAQ974-VIControl/profile/VI_daq_profile.xml) · [Operator configuration](../configs/case2/case2.operator.json)
 
 ## EdgePC startup and discovery
 

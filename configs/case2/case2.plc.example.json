@@ -1,10 +1,10 @@
 {
-  "ssd_root": "/home/aam-edge/recording",
+  "ssd_root": "/data",
   "daq": {
     "server": "IDAQ974Bid00",
     "device": "iDAQ-841,BID#1",
     "module_index": 0,
-    "profile": "../IDAQ974-VIControl/profile/VI_daq_profile.xml",
+    "profile": "../../../IDAQ974-VIControl/profile/VI_daq_profile.xml",
     "start_channel": 0,
     "channels": 8,
     "section_length": 2048,
@@ -19,5 +19,11 @@
     "offset_y": 0,
     "width": 0,
     "height": 0
+  },
+  "modbus": {
+    "bind_address": "127.0.0.1",
+    "port": 1502,
+    "unit_id": 1,
+    "calibration": "../../../IDAQ974-VIControl/tests/vi_monitor_config.json"
   }
 }

@@ -63,10 +63,13 @@ def exercise(tmp, daq_only=False):
     while plc_port == ui_port:
         plc_port = free_port()
     profile = "case2.operator-daq-only.json" if daq_only else "case2.operator.json"
-    config = json.loads((FIRMWARE / "AcquisitionController" / profile).read_text())
-    config["modbus"].update(port=plc_port, bind_address="127.0.0.1",
-                            calibration=str(FIRMWARE / "IDAQ974-VIControl/tests/vi_monitor_config.json"))
-    config["manual_ops_ui"].update(port=ui_port, asset_root=str(FIRMWARE / "SmartMeltingManualOpsUI"))
+    profile_path = FIRMWARE / "AcquisitionController" / "configs" / "case2" / profile
+    config = json.loads(profile_path.read_text())
+    modbus = config["modbus"]
+    modbus.update(port=plc_port, bind_address="127.0.0.1",
+                  calibration=str((profile_path.parent / modbus["calibration"]).resolve()))
+    ui = config["manual_ops_ui"]
+    ui.update(port=ui_port, asset_root=str((profile_path.parent / ui["asset_root"]).resolve()))
     config["synthetic_camera_fps"] = 100
     path = tmp / "bench.json"
     path.write_text(json.dumps(config))

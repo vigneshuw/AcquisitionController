@@ -1,32 +1,85 @@
 # AcquisitionController
 
-Linux C++20 application for one paired V/I and Cavitar C350 recording per melt cycle. The B&R PLC supplies cycle events through the MGate in PLC mode. A local console supplies cycle events in console mode. PFP1 on the DAQ supplies the camera clock.
+Linux C++20 application for recording iDAQ voltage and current samples and Cavitar C350 frames. The B&R PLC sends recording requests through the Moxa MGate, or a local console starts and stops a standalone test. In paired hardware mode, the iDAQ sends its sampling clock from PFP1 to camera Line0.
 
-## Build and run in CLion
+## Folder structure
 
-1. Open the `AcquisitionController` directory as a CMake project. Its sibling directories must contain the headers matching the two compiled archives. The defaults are `C350CameraControl/cmake-build-debug/libc350.a` and `IDAQ974-VIControl/cmake-build-debug/libvi_daq.a`. Rebuild the respective sibling target after changing its sources or headers. To select other matching builds, set the CMake options `-Dc350_ARCHIVE=/absolute/path/libc350.a` and `-Dvi_daq_ARCHIVE=/absolute/path/libvi_daq.a`.
-2. Use the Linux toolchain with the Baumer BGAPI2 GenICam SDK, Advantech DAQNavi SDK, cppzmq/libzmq, nlohmann_json, and libmodbus installed. On Ubuntu the Modbus development package is `libmodbus-dev`. The libraries' standalone applications use the same dependencies. The controller links ZeroMQ because the DAQ archive references it, and disables publishing for Case 2.
-3. Copy [case2.example.json](case2.example.json) alongside the original. Set `ssd_root` to an **existing writable directory on the recording SSD**. Confirm the chassis, module, profile and channel selection in Advantech Navigator. Relative paths resolve against the config file. The example requests a 10 kHz scan rate and a camera frame every 100 rising edges. Set the ROI and exposure for a camera configuration supporting that 100 fps rate. Zero width/height request the available sensor extent. Illumination is off.
-4. Build the `AcquisitionController` target. In its CLion run configuration set **Program arguments** to `--config /absolute/path/to/your-config.json`. Connect DAQ PFP1 to camera Line0 using the electrical interface in the [Case 2 specification](../C350CameraControl/Docs/ImplementationSpec/FUNCTIONAL_SPEC.md). Run and wait for **Ready**.
-5. Enter `START`, wait for **Recording**, then enter `END`. Wait for the final result and **Ready** before starting another run. `STATUS` prints the state and current or most recent run directory. Ctrl+C, SIGTERM, or closing input shuts down the controller. A shutdown during a cycle preserves partial output. A device fault ends the process after cleanup.
-
-For a terminal build and the hardware-independent lifecycle tests, run from this directory:
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
-ctest --test-dir build --output-on-failure
-./build/AcquisitionController --config case2.example.json
+```text
+AcquisitionController/
+├── CMakeLists.txt    Build targets for the controller, simulated bench, and tests
+├── README.md
+├── configs/case2/    JSON profiles and a guide to choosing and using them
+├── docs/             Functional specification, Modbus contract, and commissioning notes
+├── src/              Shared entry point, state machine, device adapters, and servers
+└── tests/            Synthetic devices and automated lifecycle and handshake tests
 ```
 
-## Run with the PLC
+[src/main.cpp](src/main.cpp) is the entry point for both executables. `AcquisitionController` links to the real iDAQ and camera adapters. `AcquisitionPlcBench` uses simulated devices and exercises the same acquisition state machine and Modbus server.
 
-Rebuild the sibling `vi_daq` target with the scan-average API before linking the controller. Use the PLC example configuration and set its bind address to the EdgePC IP facing the MGate. The server stays available on stdin EOF. The PLC owns START and the console still accepts STATUS and END. See the [PLC register map and commissioning procedure](docs/ImplementationSpec/MODBUS.md).
+## Documentation
 
-## Test PLC communication with synthetic data
+- [System overview](docs/SYSTEM_OVERVIEW.md) shows the hardware connections and HMI sequence.
+- [EdgePC operations runbook](docs/EDGEPC_OPERATIONS.md) covers boot checks, launch, SSH access, and fault recovery.
+- [Case 2 commissioning checklist](docs/CASE2_COMMISSIONING.md) records passing runs and open acceptance checks.
+- [Recording and analysis guide](docs/RECORDING_AND_ANALYSIS.md) covers integrity checks, export, and archiving.
+- [Case 2 configuration guide](configs/case2/README.md) describes all supported profiles.
 
-Run the `AcquisitionPlcBench` target with `case2.plc.bench.json` for PLC START/STOP and live synthetic V/I. Use the [bench procedure and expected readings](docs/ImplementationSpec/MODBUS.md#bench-test-with-synthetic-vi).
+## Build both executables
+
+Use CMake and a Linux C++20 compiler. Install the Baumer BGAPI2 GenICam and Advantech DAQNavi SDKs and the development packages for cppzmq/libzmq, nlohmann_json, Modbus, and libxml2. Profiles with the operator UI also require pkg-config, cpp-httplib, and OpenSSL development files. The current CMake configuration checks the hardware SDKs and archives even when you select only the simulated bench target. The bench itself runs without hardware.
+
+From the `Firmware` directory, build the sibling libraries, then configure and build the controller project.
+
+```sh
+cmake -S C350CameraControl -B C350CameraControl/cmake-build-debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build C350CameraControl/cmake-build-debug --target c350 --parallel
+cmake -S IDAQ974-VIControl -B IDAQ974-VIControl/cmake-build-debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build IDAQ974-VIControl/cmake-build-debug --target vi_daq --parallel
+cmake -S AcquisitionController -B AcquisitionController/build \
+  -DCMAKE_BUILD_TYPE=Debug -DACQUISITION_MANUAL_OPS_UI=ON
+cmake --build AcquisitionController/build --parallel
+ctest --test-dir AcquisitionController/build --output-on-failure
+```
+
+CMake finds the sibling archives in the build directories shown above. To use other builds, pass `-Dc350_ARCHIVE=/absolute/path/libc350.a` and `-Dvi_daq_ARCHIVE=/absolute/path/libvi_daq.a` when configuring AcquisitionController. Rebuild a sibling library after changing its sources or headers. On the EdgePC, you can also rebuild the existing configured tree with `cmake --build /tmp/manual-ops-build --parallel` and use its executables in the launch commands below.
+
+## Run the hardware controller
+
+Choose a hardware profile from the [Case 2 configuration guide](configs/case2/README.md). Verify that `ssd_root` is an existing writable directory, that the DAQ settings match Advantech Navigator, and that the MGate route matches the profile. For a paired test, connect PFP1 to camera Line0 through the specified electrical interface. Relative paths in a profile resolve from the directory containing the JSON file. [Camera and clock specification](../C350CameraControl/Docs/ImplementationSpec/FUNCTIONAL_SPEC.md#12-case-2--daq-sample-clock-on-line0)
+
+**PLC HMI with operator approval.** From `Firmware`, launch the standard profile with camera illumination off.
+
+```sh
+./AcquisitionController/build/AcquisitionController \
+  --config AcquisitionController/configs/case2/case2.operator.json
+```
+
+For arc-isolated commissioning, keep **Start Melting** OFF. Wait for **Ready**, turn **Request Melt** ON, and submit the [operator form](http://127.0.0.1:8080/) when the controller shows **Waiting for operator**. After **Recording** appears, turn **Request Melt** OFF to stop and finalize. Check the run manifest for completion and device counts. After resolving a latched fault, append `--ack-fault` for the recovery launch. [PLC handshake and fault recovery](docs/ImplementationSpec/MODBUS.md#operator-approval-sequence)
+
+**Standalone recording.** Use the console profile with the same executable.
+
+```sh
+./AcquisitionController/build/AcquisitionController \
+  --config AcquisitionController/configs/case2/case2.example.json
+```
+
+Wait for **Ready**, type `START`, then type `END` to stop. `STATUS` prints the state and current run directory. Wait for **Ready** before starting another run. Stop an idle controller with Ctrl+C before switching profiles.
+
+## Run the simulated bench
+
+For a local Modbus and UI test, use the synthetic UI profile. It listens for Modbus TCP on `127.0.0.1:15020` and serves the [local UI](http://127.0.0.1:8080/). If another process already uses the UI port, use a copy of the profile alongside the original and change `manual_ops_ui.port`.
+
+```sh
+./AcquisitionController/build/AcquisitionPlcBench \
+  --config SmartMeltingManualOpsUI/bench.example.json
+```
+
+Use Modbus Unit ID 1. Write FC06 value 0 to holding register offset 0, then poll FC04 offsets 0–9. After Ready (1) with clearance 1, write value 1. During Recording (3), read the synthetic V/I registers and view the synthetic preview. Write value 0 to finalize. The bench prints the temporary directory containing its run manifests.
+
+For a physical PLC/MGate link test with synthetic devices, use `AcquisitionController/configs/case2/case2.plc.bench.json` with the bench executable. The supplied profile binds to `192.168.127.10:1502`. Stop the idle hardware controller before using its port for the bench, and keep the arc isolated during the link test. [Expected bench register values](docs/ImplementationSpec/MODBUS.md#bench-test-with-synthetic-vi)
+
+In CLion, open `AcquisitionController` as a CMake project, select the executable target, and set **Program arguments** to `--config /absolute/path/to/profile.json`. Enable `ACQUISITION_MANUAL_OPS_UI` in the CMake profile when using an operator or UI bench profile.
 
 ## Output
 
-Each accepted START reserves a fresh directory under the configured root. A successful run contains `vi.bin`, the camera library's `camera/` directory, and `run.json`. The manifest includes settings, device counts, errors, and the completion flag. A run interrupted before both devices open may contain only a subset of the recording files. Use the [implementation specification and bench procedure](docs/ImplementationSpec/FUNCTIONAL_SPEC.md) to verify timing.
+Hardware profiles write one run directory per cycle under `ssd_root`, which defaults to `/data` in the supplied examples. A paired run contains `vi.bin`, camera frames and their index under `camera/`, and `run.json` with the settings, device counts, errors, warnings, and completion flag. Operator profiles also save `melt.json`. The simulated bench writes synthetic run manifests to a separate temporary root. [Functional specification](docs/ImplementationSpec/FUNCTIONAL_SPEC.md) · [Commissioning issues and fixes](docs/COMMISSIONING_ISSUES.md)
