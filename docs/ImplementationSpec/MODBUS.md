@@ -2,6 +2,8 @@
 
 The B&R PLC is the Modbus RTU client. The MGate connects to the AcquisitionController Modbus TCP server on the EdgePC. The EdgePC updates its own input-register image from the DAQ. The PLC reads that image every 100 ms.
 
+On the commissioned wired subnet, the MGate's own address is `192.168.32.12/24`. Its route for RTU station 1 targets the EdgePC at `192.168.32.11:1502` with TCP Unit ID 1. [EdgePC network checks](../EDGEPC_OPERATIONS.md#check-the-host-after-boot)
+
 | Table | Zero-based offset | Name | Meaning |
 |---|---:|---|---|
 | Holding | 0 | RunRequest | FC06 writes 1 to start or 0 to stop. FC03 reads the last accepted value, or 0 before a new handshake. |
@@ -39,8 +41,8 @@ A fault stays readable on Modbus after the acquisition worker finishes cleanup. 
 
 ## Commission the gateway
 
-1. Copy `configs/case2/case2.plc.example.json` alongside the original. Set the recording root to a writable SSD directory and `modbus.bind_address` to the EdgePC Ethernet IP facing the MGate. The example binds to loopback for local testing. It uses TCP port 1502 and Unit ID 1. Keep the calibration path pointing to the appropriate electrode file if you move the configuration.
-2. In the MGate web console select Transparent mode with **Serial Port 1** on the clients side and **TCP/IP** on the servers side. Set Serial Port 1 to RS-232 and Modbus RTU. Match the PLC's baud rate, parity, stop bits, and flow control. In Modbus ID routing, route the PLC's RTU station to the EdgePC's configured TCP IP and port, using Unit ID 1 on the TCP leg with the sample configuration. [Moxa configuration guide](https://www.moxa.com/getmedia/911aeb9a-60eb-437e-8b64-5693e9396a86/moxa-mgate-mb3170-g2-mb3270-g2-mb3470-g2-series-manual-v1.1.pdf#page=75)
+1. Copy `configs/case2/case2.plc.example.json` alongside the original. Set the recording root to a writable SSD directory and change `modbus.bind_address` from loopback to `192.168.32.11` for the commissioned EdgePC. Use TCP port 1502 and Unit ID 1. Keep the calibration path pointing to the appropriate electrode file if you move the configuration.
+2. In the MGate web console at `192.168.32.12`, select Transparent mode with **Serial Port 1** on the clients side and **TCP/IP** on the servers side. Set Serial Port 1 to RS-232 and Modbus RTU. Match the PLC's baud rate, parity, stop bits, and flow control. In Modbus ID routing, route RTU station 1 to `192.168.32.11:1502` with TCP Unit ID 1. [Moxa configuration guide](https://www.moxa.com/getmedia/911aeb9a-60eb-437e-8b64-5693e9396a86/moxa-mgate-mb3170-g2-mb3270-g2-mb3470-g2-series-manual-v1.1.pdf#page=75)
 3. Run AcquisitionController with that configuration. Use the PLC to read the two status words, then complete the zero handshake. Confirm that the selected RS-232 settings support the ten-register read at a 100 ms polling interval using the MGate Traffic Monitor and PLC diagnostics.
 4. On the bench, run two cycles and compare stable input values in the PLC to calibrated means computed from the corresponding `vi.bin` scans. Verify START, STOP, Ready/ClearToMelt, reconnect during Recording, and fault visibility and inhibit. Verify operator recovery reinitializes both devices before the next cycle.
 
@@ -48,12 +50,12 @@ A fault stays readable on Modbus after the acquisition worker finishes cleanup. 
 
 Build and run the **AcquisitionPlcBench** target. This target uses the same Modbus server and acquisition state machine as the production controller. It links synthetic devices and writes a `run.json` for each accepted cycle in a fresh temporary directory printed at startup.
 
-1. Copy `configs/case2/case2.plc.bench.json` alongside the original. The supplied settings use the EdgePC Ethernet address 192.168.127.10, TCP port 1502, and Unit ID 1. Match those settings to the active MGate route, or use loopback and a spare port for a local client.
+1. Copy `configs/case2/case2.plc.bench.json` alongside the original as `case2.plc.bench.site.json`. Set its bind address to `192.168.32.11`, TCP port to `1502`, and Unit ID to `1` for the active MGate route. For a local client, use loopback and a spare port.
 2. Build and launch from the Firmware directory. In CLion select **AcquisitionPlcBench** and pass the same `--config` argument.
 
    ```sh
    cmake --build AcquisitionController/cmake-build-debug --target AcquisitionPlcBench
-   ./AcquisitionController/cmake-build-debug/AcquisitionPlcBench --config AcquisitionController/configs/case2/case2.plc.bench.json
+   ./AcquisitionController/cmake-build-debug/AcquisitionPlcBench --config AcquisitionController/configs/case2/case2.plc.bench.site.json
    ```
 
 3. With the PLC's physical melt output disabled for the bench test, have it write FC06 value 0 to holding offset 0. Read FC04 offset 0, count 10. Expect status 1, ClearToMelt 1, and eight unavailable values.

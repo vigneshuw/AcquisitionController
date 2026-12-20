@@ -34,7 +34,7 @@ In CLion, choose the corresponding target and set **Program arguments** to `--co
 
 Stop an existing controller normally while idle before switching profiles. Hardware profiles use `/data` and reserve one run directory per recording. Before launching on another machine, set `ssd_root` to an existing writable directory and match the chassis, module, profile, and Modbus address to the installation. Relative paths for the DAQ XML, calibration and UI assets resolve from the JSON file's directory. Keep customized copies alongside the originals or update those paths.
 
-The MGate profiles ship with `192.168.127.10:1502`, Unit ID `1`. The UI listens locally at `http://127.0.0.1:8080/`. After resolving a latched hardware fault, append `--ack-fault` for the recovery launch.
+On the commissioned EdgePC, set `modbus.bind_address` to `192.168.32.11` in each MGate-facing profile you use. Verify this field in repository examples and any older installed copies before launching. The MGate uses `192.168.32.12/24` and routes station 1 to `192.168.32.11:1502`, Unit ID `1`. The UI listens locally at `http://127.0.0.1:8080/`. After resolving a latched hardware fault, append `--ack-fault` for the recovery launch. [EdgePC network checks](../../docs/EDGEPC_OPERATIONS.md#check-the-host-after-boot)
 
 ## Start and stop a test
 

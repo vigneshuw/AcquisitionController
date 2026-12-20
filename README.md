@@ -45,7 +45,7 @@ CMake finds the sibling archives in the build directories shown above. To use ot
 
 ## Run the hardware controller
 
-Choose a hardware profile from the [Case 2 configuration guide](configs/case2/README.md). Verify that `ssd_root` is an existing writable directory, that the DAQ settings match Advantech Navigator, and that the MGate route matches the profile. For a paired test, connect PFP1 to camera Line0 through the specified electrical interface. Relative paths in a profile resolve from the directory containing the JSON file. [Camera and clock specification](../C350CameraControl/Docs/ImplementationSpec/FUNCTIONAL_SPEC.md#12-case-2--daq-sample-clock-on-line0)
+Choose a hardware profile from the [Case 2 configuration guide](configs/case2/README.md). Verify that `ssd_root` is an existing writable directory and that the DAQ settings match Advantech Navigator. For the EdgePC installation, set `modbus.bind_address` to `192.168.32.11` in the profile you run. The MGate at `192.168.32.12` routes station 1 to `192.168.32.11:1502`. For a paired test, connect PFP1 to camera Line0 through the specified electrical interface. Relative paths in a profile resolve from the directory containing the JSON file. [Camera and clock specification](../C350CameraControl/Docs/ImplementationSpec/FUNCTIONAL_SPEC.md#12-case-2--daq-sample-clock-on-line0)
 
 **PLC HMI with operator approval.** From `Firmware`, launch the standard profile with camera illumination off.
 
@@ -76,7 +76,7 @@ For a local Modbus and UI test, use the synthetic UI profile. It listens for Mod
 
 Use Modbus Unit ID 1. Write FC06 value 0 to holding register offset 0, then poll FC04 offsets 0–9. After Ready (1) with clearance 1, write value 1. During Recording (3), read the synthetic V/I registers and view the synthetic preview. Write value 0 to finalize. The bench prints the temporary directory containing its run manifests.
 
-For a physical PLC/MGate link test with synthetic devices, use `AcquisitionController/configs/case2/case2.plc.bench.json` with the bench executable. The supplied profile binds to `192.168.127.10:1502`. Stop the idle hardware controller before using its port for the bench, and keep the arc isolated during the link test. [Expected bench register values](docs/ImplementationSpec/MODBUS.md#bench-test-with-synthetic-vi)
+For a physical PLC/MGate link test with synthetic devices, use a copy of `AcquisitionController/configs/case2/case2.plc.bench.json` with `modbus.bind_address` set to `192.168.32.11` and port `1502`. Stop the idle hardware controller before using its port for the bench, and keep the arc isolated during the link test. [Expected bench register values](docs/ImplementationSpec/MODBUS.md#bench-test-with-synthetic-vi)
 
 In CLion, open `AcquisitionController` as a CMake project, select the executable target, and set **Program arguments** to `--config /absolute/path/to/profile.json`. Enable `ACQUISITION_MANUAL_OPS_UI` in the CMake profile when using an operator or UI bench profile.
 

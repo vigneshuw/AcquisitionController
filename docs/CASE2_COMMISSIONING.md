@@ -6,7 +6,7 @@ Use `case2.operator.json` with the C350 and iDAQ powered, PFP1 wired to Line0 th
 
 | Step | Expected result |
 |---|---|
-| Boot and connect | Controller and MGate reachable, camera connected, and DAQ check passed. PLC completes the zero handshake and reads Ready (1) with `ClearToMelt = 0`. |
+| Boot and connect | MGate `192.168.32.12` connected to the controller at `192.168.32.11:1502`, camera connected, and DAQ check passed. PLC completes the zero handshake and reads Ready (1) with `ClearToMelt = 0`. |
 | Turn Request Melt ON | Status changes to Waiting for operator (8). Clearance stays low. |
 | Submit the form | Valid metadata is written to `melt.json`. Arming (2) leads to Recording (3) with clearance high. A short Arming state can fall between PLC polls. |
 | Observe capture | Preview receives frames. On a sustained run, DAQ telemetry becomes available after a complete measurement window. |

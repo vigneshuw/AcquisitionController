@@ -7,8 +7,8 @@ flowchart LR
     Operator["Operator"] --> HMI["B&R HMI"]
     Operator --> Browser["Operator browser"]
     HMI --> PLC["B&R PLC"]
-    PLC <-->|Modbus RTU| MGate["Moxa MGate"]
-    subgraph EdgePC["EdgePC"]
+    PLC <-->|Modbus RTU| MGate["Moxa MGate MB3170-G2 (192.168.32.12)"]
+    subgraph EdgePC["EdgePC (192.168.32.11)"]
         Controller["AcquisitionController"]
         UI["Local operator UI"]
         SSD["Recording SSD"]
@@ -16,13 +16,13 @@ flowchart LR
         Controller --> SSD
     end
     Browser --> UI
-    MGate <-->|Modbus TCP| Controller
+    MGate <-->|Modbus TCP 1502, Unit ID 1| Controller
     Controller <-->|DAQNavi over Ethernet| DAQ["iDAQ-974 / iDAQ-841"]
     Controller <-->|USB3 Vision| Camera["Cavitar C350"]
     DAQ -->|"PFP1 clock via level shifter → Line0"| Camera
 ```
 
-The standard profiles use eight iDAQ channels at 10 kHz. The C350 counts 100 rising edges per frame for a nominal 100 fps. The browser preview is capped at 30 fps and the recorder saves the full camera stream. [Case 2 profiles](../configs/case2/README.md) · [Camera clock specification](../../C350CameraControl/Docs/ImplementationSpec/FUNCTIONAL_SPEC.md#12-case-2--daq-sample-clock-on-line0)
+The EdgePC and MGate share the `192.168.32.0/24` wired subnet. The operator UI listens on `127.0.0.1:8080`. The standard profiles use eight iDAQ channels at 10 kHz. The C350 counts 100 rising edges per frame for a nominal 100 fps. The browser preview is capped at 30 fps and the recorder saves the full camera stream. [EdgePC network checks](EDGEPC_OPERATIONS.md#check-the-host-after-boot) · [Case 2 profiles](../configs/case2/README.md) · [Camera clock specification](../../C350CameraControl/Docs/ImplementationSpec/FUNCTIONAL_SPEC.md#12-case-2--daq-sample-clock-on-line0)
 
 ## Operator approval sequence
 
